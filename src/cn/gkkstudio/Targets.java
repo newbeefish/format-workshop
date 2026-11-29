@@ -157,12 +157,12 @@ final class Targets {
         Set<String> source = switch (mode) {
             case IMAGE -> Formats.IMAGE;
             case VIDEO -> Formats.VIDEO;
-            case AUDIO -> Formats.AUDIO;
+            case AUDIO, SCORE -> Formats.AUDIO;
         };
         List<String> order = switch (mode) {
             case IMAGE -> IMAGE_ORDER;
             case VIDEO -> VIDEO_ORDER;
-            case AUDIO -> AUDIO_ORDER;
+            case AUDIO, SCORE -> AUDIO_ORDER;
         };
         LinkedHashSet<String> ordered = new LinkedHashSet<>();
         for (String extension : order) {
@@ -199,6 +199,7 @@ final class Targets {
                 encoder = encoder != null ? encoder : AUDIO_ENCODER.get(bare);
                 yield encoder != null && encoderAvailable(encoder);
             }
+            case SCORE -> false;
         };
     }
 
@@ -227,6 +228,7 @@ final class Targets {
             case IMAGE -> Set.of("jpg", "jpeg", "jpe", "jfif", "webp").contains(target.extension());
             case VIDEO -> !"gif".equals(target.extension());
             case AUDIO -> "mp3".equals(target.extension());
+            case SCORE -> false;
         };
     }
 

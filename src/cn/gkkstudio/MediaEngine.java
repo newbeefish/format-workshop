@@ -236,7 +236,7 @@ final class MediaEngine implements AutoCloseable {
             FastPath.Decision decision = switch (settings.mode()) {
                 case VIDEO -> FastPath.decideVideo(container, probe.video(), probe.audio(), copyPreferred, resized);
                 case AUDIO -> FastPath.decideAudio(container, probe.audio(), copyPreferred);
-                case IMAGE -> new FastPath.Decision(FastPath.Kind.ENCODE, "");
+                case IMAGE, SCORE -> new FastPath.Decision(FastPath.Kind.ENCODE, "");
             };
             List<String> codecArgs = decision.copying()
                     ? copyArguments(settings, container, decision.kind() == FastPath.Kind.COPY_ALL)

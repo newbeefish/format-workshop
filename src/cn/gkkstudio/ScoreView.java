@@ -1,0 +1,693 @@
+package cn.gkkstudio;
+
+import java.awt.BorderLayout;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
+import javax.swing.JButton;
+import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
+import javax.swing.JComponent;
+import javax.swing.JFileChooser;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JProgressBar;
+import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.JTextField;
+import javax.swing.SpinnerNumberModel;
+import javax.swing.SwingUtilities;
+import javax.swing.table.DefaultTableModel;
+
+/**
+ * 扒谱板块：拖入音频 → 引擎分离声部并转写 → 导出 MIDI / MusicXML / ABC / LilyPond / 简谱。
+ *
+ * <p>引擎在 {@code app\engine}（便携 Python + 模型），进度靠读它的 {@code ##PROGRESS} 行。
+ */
+final class ScoreView extends JPanel implements BoardView {
+
+    private final Path rootDirectory;
+    private final SystemCapabilities.Toolchain tools;
+
+    private final DefaultTableModel model = new DefaultTableModel(new Object[]{"文件", "大小", "状态", "进度"}, 0) {
+        @Override
+        public boolean isCellEditable(int row, int column) {
+            return false;
+        }
+    };
+    private final JTable table = new JTable(this.model);
+    private final List<Path> queue = new ArrayList<>();
+
+    private final JComboBox<ScoreEngine.Quality> qualityBox = new JComboBox<>(ScoreEngine.Quality.values());
+    private final JComboBox<String> stemsBox = new JComboBox<>(new String[]{"单轨（混音一起扒·最快）", "2 声部（人声 / 伴奏）",
+            "4 声部（人声 / 鼓 / 贝斯 / 其他）", "6 声部（+ 吉他 / 钢琴）"});
+    private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
+    private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
+    private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
+    private final JCheckBox midBox = new JCheckBox("MIDI", true);
+    private final JCheckBox xmlBox = new JCheckBox("XML", true);
+    private final JCheckBox abcBox = new JCheckBox("ABC", true);
+    private final JCheckBox lyBox = new JCheckBox("Lily", true);
+    private final JCheckBox txtBox = new JCheckBox("简谱", true);
+    private final JTextField outputField = new JTextField();
+    private final JButton startButton = UiKit.primaryButton("开始扒谱");
+    private final JButton cancelButton = UiKit.secondaryButton("取消");
+    private final JProgressBar progress = new JProgressBar();
+    private final JLabel statusLabel = new JLabel("把音频拖进来，或点“添加文件”");
+    private final JTextArea logArea = new JTextArea(5, 30);
+    private final AtomicBoolean cancelled = new AtomicBoolean();
+    private volatile Process process;
+    private volatile boolean running;
+
+    ScoreView(Path rootDirectory, SystemCapabilities.Toolchain tools) {
+        this.rootDirectory = rootDirectory;
+        this.tools = tools;
+        this.setOpaque(false);
+        this.setLayout(new BorderLayout(0, 18));
+        this.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
+        this.add(buildMain(), BorderLayout.CENTER);
+        this.add(buildSettings(), BorderLayout.EAST);
+    }
+
+    // ------------------------------------------------------------------ 接口
+
+    @Override
+    public JComponent component() {
+        return this;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return this.running;
+    }
+
+    @Override
+    public void setUseGpu(boolean useGpu) {
+        // 扒谱的算力由引擎自己挑（有 CUDA 就用），这里不用管
+    }
+
+    @Override
+    public void close() {
+        this.cancelled.set(true);
+        Process current = this.process;
+        if (current != null) {
+            current.destroyForcibly();
+        }
+    }
+
+    @Override
+    public void addPaths(List<Path> paths) {
+        if (this.running) {
+            return;
+        }
+        int added = 0;
+        for (Path path : paths) {
+            if (!Files.isRegularFile(path)) {
+                continue;
+            }
+            if (this.queue.contains(path)) {
+                continue;
+            }
+            this.queue.add(path);
+            double megabytes;
+            try {
+                megabytes = Files.size(path) / 1024.0 / 1024.0;
+            } catch (Exception exception) {
+                megabytes = 0;
+            }
+            this.model.addRow(new Object[]{path.getFileName().toString(),
+                    String.format("%.1f MB", megabytes), "等待", "0%"});
+            added++;
+        }
+        if (added > 0) {
+            this.statusLabel.setText("已加入 " + this.queue.size() + " 个文件");
+        }
+    }
+
+    // ------------------------------------------------------------------ 主区
+
+    private JComponent buildMain() {
+        JPanel column = new JPanel(new BorderLayout(0, 18));
+        column.setOpaque(false);
+
+        UiKit.RoundedPanel drop = new UiKit.RoundedPanel(java.awt.Color.WHITE, 22);
+        drop.setLayout(new BoxLayout(drop, BoxLayout.Y_AXIS));
+        drop.setBorder(BorderFactory.createEmptyBorder(24, 24, 24, 24));
+        drop.setPreferredSize(new Dimension(0, 200));
+        JLabel title = new JLabel("添加要扒谱的音频", JLabel.CENTER);
+        title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 19.0f));
+        title.setForeground(UiKit.TEXT);
+        JLabel hint = new JLabel("拖进来，或点下面的按钮选择；一首歌一条队列", JLabel.CENTER);
+        hint.setForeground(UiKit.MUTED);
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
+        buttons.setOpaque(false);
+        JButton addFile = UiKit.secondaryButton("添加文件…");
+        addFile.addActionListener(event -> this.choose(false));
+        JButton addFolder = UiKit.secondaryButton("添加文件夹…");
+        addFolder.addActionListener(event -> this.choose(true));
+        buttons.add(addFile);
+        buttons.add(addFolder);
+        title.setAlignmentX(Component.CENTER_ALIGNMENT);
+        hint.setAlignmentX(Component.CENTER_ALIGNMENT);
+        buttons.setAlignmentX(Component.CENTER_ALIGNMENT);
+        drop.add(Box.createVerticalStrut(6));
+        drop.add(title);
+        drop.add(Box.createVerticalStrut(8));
+        drop.add(hint);
+        drop.add(Box.createVerticalStrut(14));
+        drop.add(buttons);
+        column.add(drop, BorderLayout.NORTH);
+
+        JPanel listCard = new UiKit.RoundedPanel(java.awt.Color.WHITE, 22);
+        listCard.setLayout(new BorderLayout(0, 12));
+        listCard.setBorder(BorderFactory.createEmptyBorder(16, 20, 16, 20));
+        JPanel header = new JPanel(new BorderLayout());
+        header.setOpaque(false);
+        JLabel count = new JLabel("待扒谱的文件");
+        count.setFont(count.getFont().deriveFont(java.awt.Font.BOLD, 15.0f));
+        count.setForeground(UiKit.TEXT);
+        header.add(count, BorderLayout.WEST);
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        actions.setOpaque(false);
+        JButton remove = UiKit.secondaryButton("移除选中");
+        remove.addActionListener(event -> this.removeSelected());
+        JButton clear = UiKit.secondaryButton("清空列表");
+        clear.addActionListener(event -> {
+            if (!this.running) {
+                this.queue.clear();
+                this.model.setRowCount(0);
+            }
+        });
+        actions.add(remove);
+        actions.add(clear);
+        header.add(actions, BorderLayout.EAST);
+        listCard.add(header, BorderLayout.NORTH);
+
+        this.table.setRowHeight(34);
+        this.table.setFillsViewportHeight(true);
+        this.table.getTableHeader().setReorderingAllowed(false);
+        this.table.setFillsViewportHeight(true);
+        this.table.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
+        int[] widths = {300, 70, 180, 80};
+        for (int index = 0; index < widths.length; index++) {
+            this.table.getColumnModel().getColumn(index).setPreferredWidth(widths[index]);
+        }
+        JScrollPane scroll = new JScrollPane(this.table);
+        scroll.setBorder(BorderFactory.createEmptyBorder());
+        scroll.getViewport().setBackground(java.awt.Color.WHITE);
+        this.table.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent event) {
+                // 双击看状态，不做额外事
+            }
+        });
+        listCard.add(scroll, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new BorderLayout(10, 0));
+        footer.setOpaque(false);
+        this.progress.setStringPainted(true);
+        this.progress.setPreferredSize(new Dimension(0, 10));
+        this.statusLabel.setForeground(UiKit.MUTED);
+        footer.add(this.statusLabel, BorderLayout.CENTER);
+        listCard.add(footer, BorderLayout.SOUTH);
+
+        column.add(listCard, BorderLayout.CENTER);
+        return column;
+    }
+
+    // ------------------------------------------------------------------ 右栏
+
+    private JComponent buildSettings() {
+        UiKit.RoundedPanel card = new UiKit.RoundedPanel(java.awt.Color.WHITE, 24);
+        card.setLayout(new BorderLayout(0, 12));
+        card.setBorder(BorderFactory.createEmptyBorder(20, 20, 20, 20));
+        card.setPreferredSize(new Dimension(308, 0));
+
+        JPanel body = new JPanel();
+        body.setOpaque(false);
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        body.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        JLabel title = new JLabel("扒谱设置");
+        title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 20.0f));
+        title.setForeground(UiKit.TEXT);
+        title.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(title);
+        body.add(Box.createVerticalStrut(10));
+
+        body.add(this.row("质量", this.qualityBox, "越高越准也越慢"));
+        body.add(Box.createVerticalStrut(6));
+        body.add(this.row("声部", this.stemsBox, "决定要不要分离人声/鼓/贝斯"));
+        body.add(Box.createVerticalStrut(8));
+        body.add(this.row("合并轨道", this.mergeBox, "超过上限时按家族合并"));
+        body.add(Box.createVerticalStrut(8));
+        body.add(this.row("线程数", this.threadsSpinner, "CPU 线程越多越快（建议核心数一半）"));
+        body.add(Box.createVerticalStrut(10));
+
+        this.vocalBox.setOpaque(false);
+        this.vocalBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.vocalBox.setToolTipText("不勾则人声轨不导出（伴奏谱更干净）");
+        body.add(this.vocalBox);
+        body.add(Box.createVerticalStrut(10));
+
+        JLabel formatLabel = new JLabel("导出格式");
+        formatLabel.setForeground(UiKit.MUTED);
+        formatLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(formatLabel);
+        body.add(Box.createVerticalStrut(4));
+        JPanel formats = new JPanel(new java.awt.GridLayout(2, 3, 4, 2));
+        formats.setOpaque(false);
+        formats.setAlignmentX(Component.LEFT_ALIGNMENT);
+        formats.setMaximumSize(new Dimension(268, 56));
+        this.midBox.setToolTipText("标准 MIDI（Type 1，多轨）");
+        this.xmlBox.setToolTipText("MusicXML，MuseScore 等能打开");
+        this.abcBox.setToolTipText("ABC 记谱（纯文本乐谱）");
+        this.lyBox.setToolTipText("LilyPond 源码，可编译成漂亮 PDF");
+        this.txtBox.setToolTipText("简谱文本，方便手改");
+        for (JCheckBox box : new JCheckBox[]{this.midBox, this.xmlBox, this.abcBox, this.lyBox, this.txtBox}) {
+            box.setOpaque(false);
+            box.setFont(box.getFont().deriveFont(12.0f));
+            formats.add(box);
+        }
+        body.add(formats);
+        body.add(Box.createVerticalStrut(8));
+
+        JLabel outputLabel = new JLabel("保存位置");
+        outputLabel.setForeground(UiKit.MUTED);
+        outputLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(outputLabel);
+        body.add(Box.createVerticalStrut(3));
+        this.outputField.setText(this.rootDirectory.resolve("score").toString());
+        this.outputField.setMaximumSize(new Dimension(268, 34));
+        this.outputField.setPreferredSize(new Dimension(268, 34));
+        this.outputField.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(this.outputField);
+        body.add(Box.createVerticalStrut(6));
+        JButton chooseOutput = UiKit.secondaryButton("更改文件夹…");
+        chooseOutput.setAlignmentX(Component.LEFT_ALIGNMENT);
+        chooseOutput.setMaximumSize(new Dimension(268, 34));
+        chooseOutput.addActionListener(event -> this.chooseOutput());
+        body.add(chooseOutput);
+        body.add(Box.createVerticalStrut(10));
+
+        this.statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.logArea.setEditable(false);
+        this.logArea.setLineWrap(true);
+        this.logArea.setWrapStyleWord(true);
+        this.logArea.setFont(this.logArea.getFont().deriveFont(11.0f));
+        this.logArea.setBackground(new java.awt.Color(0xF7F7FA));
+        this.logArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+        JScrollPane logScroll = new JScrollPane(this.logArea);
+        logScroll.setBorder(BorderFactory.createEmptyBorder());
+        logScroll.setPreferredSize(new Dimension(268, 60));
+        logScroll.setMaximumSize(new Dimension(268, 60));
+        logScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(logScroll);
+
+        card.add(body, BorderLayout.CENTER);
+
+        JPanel bottom = new JPanel();
+        bottom.setOpaque(false);
+        bottom.setLayout(new BoxLayout(bottom, BoxLayout.Y_AXIS));
+        this.startButton.setAlignmentX(Component.CENTER_ALIGNMENT);
+        this.startButton.setMaximumSize(new Dimension(268, 42));
+        this.startButton.setPreferredSize(new Dimension(268, 42));
+        this.startButton.addActionListener(event -> this.start());
+        this.cancelButton.setAlignmentX(Component.CENTER_ALIGNMENT);
+        this.cancelButton.setMaximumSize(new Dimension(268, 34));
+        this.cancelButton.setVisible(false);
+        this.cancelButton.addActionListener(event -> {
+            this.cancelled.set(true);
+            Process current = this.process;
+            if (current != null) {
+                current.destroyForcibly();
+            }
+            this.appendLog("已请求取消…");
+        });
+        bottom.add(this.progress);
+        bottom.add(Box.createVerticalStrut(8));
+        bottom.add(this.startButton);
+        bottom.add(Box.createVerticalStrut(6));
+        bottom.add(this.cancelButton);
+        card.add(bottom, BorderLayout.SOUTH);
+        return card;
+    }
+
+    private JComponent row(String label, JComponent field, String tooltip) {
+        if (field instanceof javax.swing.JComboBox<?> combo) {
+            combo.putClientProperty("JComponent.sizeVariant", "small");
+        }
+        JPanel row = new JPanel(new BorderLayout(0, 4));
+        row.setOpaque(false);
+        row.setAlignmentX(Component.LEFT_ALIGNMENT);
+        JLabel caption = new JLabel(label);
+        caption.setForeground(UiKit.MUTED);
+        caption.setToolTipText(tooltip);
+        row.add(caption, BorderLayout.NORTH);
+        field.setPreferredSize(new Dimension(268, 34));
+        field.setMinimumSize(new Dimension(180, 34));
+        field.setMaximumSize(new Dimension(268, 34));
+        if (field instanceof javax.swing.JComboBox<?> combo) {
+            combo.setPrototypeDisplayValue(null);
+        }
+        field.setToolTipText(tooltip);
+        row.add(field, BorderLayout.CENTER);
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 60));
+        return row;
+    }
+
+    // ------------------------------------------------------------------ 动作
+
+    private static int defaultThreads() {
+        return Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
+    }
+
+    private void choose(boolean folder) {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle(folder ? "选择文件夹" : "选择音频");
+        chooser.setFileSelectionMode(folder ? JFileChooser.DIRECTORIES_ONLY : JFileChooser.FILES_AND_DIRECTORIES);
+        chooser.setMultiSelectionEnabled(true);
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            List<Path> paths = new ArrayList<>();
+            for (File file : chooser.getSelectedFiles()) {
+                if (file.isDirectory()) {
+                    try (var stream = Files.list(file.toPath())) {
+                        stream.filter(Files::isRegularFile)
+                                .filter(path -> Mode.SCORE.supports(MediaEngine.extension(path)))
+                                .forEach(paths::add);
+                    } catch (Exception exception) {
+                        this.appendLog("读取文件夹失败：" + exception.getMessage());
+                    }
+                } else {
+                    paths.add(file.toPath());
+                }
+            }
+            this.addPaths(paths);
+        }
+    }
+
+    private void chooseOutput() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            this.outputField.setText(chooser.getSelectedFile().getAbsolutePath());
+        }
+    }
+
+    private void removeSelected() {
+        if (this.running) {
+            return;
+        }
+        int[] rows = this.table.getSelectedRows();
+        for (int index = rows.length - 1; index >= 0; index--) {
+            this.queue.remove(rows[index]);
+            this.model.removeRow(rows[index]);
+        }
+    }
+
+    /**
+     * 没有引擎时：找“扒谱引擎-x.y.z.7z”并用内置 7zr 解到 app\engine。
+     * 找的顺序：程序目录、安装包所在目录、桌面、最后让用户自己选。
+     */
+    private boolean installEnginePack() {
+        List<Path> candidates = new ArrayList<>();
+        Path ffmpeg = this.tools.ffmpeg();
+        if (ffmpeg != null && ffmpeg.getParent() != null) {
+            Path appDir = ffmpeg.getParent().getParent();
+            if (appDir != null) {
+                candidates.add(appDir);
+            }
+        }
+        candidates.add(this.rootDirectory);
+        Path desktop = Path.of(System.getProperty("user.home", ".")).resolve("Desktop");
+        candidates.add(desktop);
+        Path pack = null;
+        for (Path directory : candidates) {
+            if (directory == null || !Files.isDirectory(directory)) {
+                continue;
+            }
+            try (var stream = Files.list(directory)) {
+                pack = stream.filter(path -> {
+                            String name = path.getFileName().toString();
+                            return name.startsWith("扒谱引擎") && name.endsWith(".7z");
+                        })
+                        .findFirst().orElse(null);
+            } catch (Exception ignored) {
+                // 目录不可读就算了
+            }
+            if (pack != null) {
+                break;
+            }
+        }
+        if (pack == null) {
+            int choice = JOptionPane.showConfirmDialog(this,
+                    "扒谱引擎还没装。\n\n如果下载过“扒谱引擎-2.4.0.7z”，点“是”选它，"
+                            + "程序会自动解压到 app\\engine（需要约 1.5 GB）。",
+                    "缺少扒谱引擎", JOptionPane.YES_NO_OPTION);
+            if (choice != JOptionPane.YES_OPTION) {
+                return false;
+            }
+            JFileChooser chooser = new JFileChooser();
+            chooser.setDialogTitle("选择扒谱引擎包（.7z）");
+            chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("引擎包（.7z）", "7z"));
+            if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+                return false;
+            }
+            pack = chooser.getSelectedFile().toPath();
+        }
+        Path sevenZip = this.tools.ffmpeg() == null ? null : this.tools.ffmpeg().getParent().resolve("7zr.exe");
+        if (sevenZip == null || !Files.isRegularFile(sevenZip)) {
+            this.appendLog("缺少 7zr.exe，没法解压引擎包");
+            return false;
+        }
+        Path target = engineDirectory();
+        this.appendLog("正在解压引擎包：" + pack.getFileName() + " → " + target);
+        this.progress.setIndeterminate(true);
+        try {
+            List<String> command = List.of(sevenZip.toString(), "x", pack.toAbsolutePath().toString(),
+                    "-o" + target.toAbsolutePath(), "-y");
+            Process unzip = new ProcessBuilder(command).redirectErrorStream(true).start();
+            try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(unzip.getInputStream(),
+                    java.nio.charset.StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.contains("%") || line.startsWith("Everything")) {
+                        this.statusLabel.setText("解压引擎：" + line.trim());
+                    }
+                }
+            }
+            unzip.waitFor();
+            this.appendLog("引擎包解压完成");
+            return ScoreEngine.diagnose(target) == null;
+        } catch (Exception exception) {
+            this.appendLog("解压引擎包失败：" + exception.getMessage());
+            return false;
+        } finally {
+            this.progress.setIndeterminate(false);
+        }
+    }
+
+    private Path engineDirectory() {
+        Path ffmpeg = this.tools.ffmpeg();
+        if (ffmpeg != null && ffmpeg.getParent() != null) {
+            Path tools = ffmpeg.getParent();
+            Path candidate = tools.getParent() == null ? null : tools.getParent().resolve("engine");
+            if (candidate != null && Files.isDirectory(candidate)) {
+                return candidate;
+            }
+        }
+        return this.rootDirectory.resolve("engine");
+    }
+
+    private void start() {
+        if (this.running) {
+            return;
+        }
+        if (this.queue.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "先把要扒谱的音频拖进来。", "还没有文件", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        String problem = ScoreEngine.diagnose(engineDirectory());
+        if (problem != null && this.installEnginePack()) {
+            problem = ScoreEngine.diagnose(engineDirectory());
+        }
+        if (problem != null) {
+            JOptionPane.showMessageDialog(this,
+                    "扒谱引擎不可用：" + problem + "\n\n引擎在 app\\engine 目录（便携 Python + 模型），"
+                            + "完整版安装包自带；精简版需要另外装。",
+                    "引擎缺失", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        Path output = Path.of(this.outputField.getText().trim().isEmpty()
+                ? this.rootDirectory.resolve("score").toString() : this.outputField.getText().trim());
+        try {
+            Files.createDirectories(output);
+        } catch (Exception exception) {
+            JOptionPane.showMessageDialog(this, "输出目录无法创建：" + exception.getMessage(), "路径错误",
+                    JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        ScoreEngine.Quality quality = (ScoreEngine.Quality) this.qualityBox.getSelectedItem();
+        int stems = switch (this.stemsBox.getSelectedIndex()) {
+            case 1 -> 2;
+            case 2 -> 4;
+            case 3 -> 6;
+            default -> 0;
+        };
+        int mergeTo = switch (this.mergeBox.getSelectedIndex()) {
+            case 1 -> 16;
+            case 2 -> 8;
+            case 3 -> 4;
+            default -> 0;
+        };
+        int threads = (Integer) this.threadsSpinner.getValue();
+        boolean vocal = this.vocalBox.isSelected();
+        List<String> formats = new ArrayList<>();
+        if (this.midBox.isSelected()) {
+            formats.add("mid");
+        }
+        if (this.xmlBox.isSelected()) {
+            formats.add("musicxml");
+        }
+        if (this.abcBox.isSelected()) {
+            formats.add("abc");
+        }
+        if (this.lyBox.isSelected()) {
+            formats.add("ly");
+        }
+        if (this.txtBox.isSelected()) {
+            formats.add("txt");
+        }
+        if (formats.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "至少选一种导出格式。", "没选格式", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        this.running = true;
+        this.cancelled.set(false);
+        this.logArea.setText("");
+        this.startButton.setVisible(false);
+        this.cancelButton.setVisible(true);
+        this.progress.setValue(0);
+        List<Path> files = new ArrayList<>(this.queue);
+        new Thread(() -> this.runAll(files, output, quality, stems, mergeTo, threads, vocal, formats),
+                "score-runner").start();
+    }
+
+    private void runAll(List<Path> files, Path output, ScoreEngine.Quality quality, int stems, int mergeTo,
+            int threads, boolean vocal, List<String> formats) {
+        int done = 0;
+        int failed = 0;
+        for (int index = 0; index < files.size(); index++) {
+            if (this.cancelled.get()) {
+                break;
+            }
+            Path source = files.get(index);
+            int row = index;
+            SwingUtilities.invokeLater(() -> {
+                this.model.setValueAt("扒谱中…", row, 2);
+                this.model.setValueAt("0%", row, 3);
+            });
+            Path workDir = output.resolve(safeName(source) + "_中间文件");
+            this.appendLog("开始：" + source.getFileName());
+            long started = System.currentTimeMillis();
+            try {
+                ScoreEngine engine = new ScoreEngine(engineDirectory(), this.tools.ffmpeg());
+                ScoreEngine.Result result = engine.run(source, workDir, quality, stems, threads, vocal,
+                        (percent, message) -> {
+                            SwingUtilities.invokeLater(() -> {
+                                this.model.setValueAt(message, row, 2);
+                                this.model.setValueAt(percent + "%", row, 3);
+                                this.progress.setValue(percent);
+                                this.statusLabel.setText(message);
+                            });
+                        });
+                engine.logLines().forEach(this::appendLog);
+                Score score = result.toScore(mergeTo, vocal);
+                String baseName = safeName(source);
+                int exported = 0;
+                for (String extension : formats) {
+                    Path target = output.resolve(baseName + "." + extension);
+                    ScoreExport.write(score, target, baseName);
+                    exported++;
+                }
+                // 每轨单独一份，文件名带乐器
+                Path tracks = output.resolve(baseName + "_分轨");
+                Files.createDirectories(tracks);
+                for (Score.Part part : score.nonEmpty()) {
+                    Score one = new Score();
+                    one.resolution = score.resolution;
+                    one.bpm = score.bpm;
+                    one.parts.add(part);
+                    String name = ScoreEngine.trackFileName(part);
+                    for (String extension : formats) {
+                        ScoreExport.write(one, tracks.resolve(name + "." + extension), baseName + " · " + part.name);
+                    }
+                }
+                double seconds = (System.currentTimeMillis() - started) / 1000.0;
+                this.appendLog(String.format("完成：%d 条轨、%d 个音，用时 %.0f 秒，导出 %d 个文件（外加每轨 %d 份）",
+                        score.nonEmpty().size(), score.noteCount(), seconds, exported, score.nonEmpty().size()));
+                SwingUtilities.invokeLater(() -> {
+                    this.model.setValueAt("完成", row, 2);
+                    this.model.setValueAt("100%", row, 3);
+                });
+                done++;
+            } catch (Exception exception) {
+                failed++;
+                String message = exception.getMessage() == null ? exception.toString() : exception.getMessage();
+                this.appendLog("失败：" + source.getFileName() + " → " + message);
+                SwingUtilities.invokeLater(() -> {
+                    this.model.setValueAt("失败：" + truncate(message, 40), row, 2);
+                    this.model.setValueAt("—", row, 3);
+                });
+            }
+        }
+        int finished = done;
+        int broken = failed;
+        SwingUtilities.invokeLater(() -> {
+            this.running = false;
+            this.startButton.setVisible(true);
+            this.cancelButton.setVisible(false);
+            this.progress.setValue(this.cancelled.get() ? 0 : 100);
+            this.statusLabel.setText(this.cancelled.get() ? "已取消"
+                    : "完成 " + finished + " 个" + (broken > 0 ? "，失败 " + broken + " 个" : ""));
+            JOptionPane.showMessageDialog(this,
+                    this.cancelled.get() ? "已取消。" : "完成 " + finished + " 个"
+                            + (broken > 0 ? "，失败 " + broken + " 个，看右侧日志" : "") + "。\n\n输出目录：\n" + output,
+                    "扒谱结束", broken > 0 ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE);
+        });
+    }
+
+    private void appendLog(String line) {
+        SwingUtilities.invokeLater(() -> {
+            this.logArea.append(line + "\n");
+            this.logArea.setCaretPosition(this.logArea.getDocument().getLength());
+        });
+    }
+
+    private static String safeName(Path path) {
+        String name = path.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        return base.replaceAll("[\\\\/:*?\"<>|]", "_");
+    }
+
+    private static String truncate(String text, int limit) {
+        String single = text.replace('\n', ' ');
+        return single.length() <= limit ? single : single.substring(0, limit) + "…";
+    }
+}

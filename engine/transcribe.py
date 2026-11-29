@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""格式作坊 · 扒谱引擎
+
+把一首歌拆成人声 / 鼓 / 贝斯 / 吉他 / 钢琴 / 其他（Demucs），
+再用 MT3 家族模型把每个声部转成带乐器编号的多轨 MIDI。
+
+调用方（Java 端）只关心两件事：stdout 里的 ``##PROGRESS`` 行，
+和 ``--manifest`` 指向的 JSON 清单。
+
+用法示例：
+  python transcribe.py --input song.wav --out out_dir --model mr_mt3 \
+      --stems 6 --threads 4 --quality standard --manifest out_dir/manifest.json
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+
+PROGRESS_PREFIX = "##PROGRESS"
+
+# 各声部默认的 GM 音色（1 起，和 MIDI 的 program 差 1）
+STEM_PROGRAM = {
+    "vocals": 54,   # Synth Voice（人声）
+    "drums": 1,     # 打击乐走通道 10，program 其实无所谓
+    "bass": 34,     # Electric Bass (finger)
+    "guitar": 26,   # Electric Guitar (jazz)
+    "piano": 1,     # Acoustic Grand Piano
+    "other": 49,    # String Ensemble 1
+}
+
+STEM_LABEL = {
+    "vocals": "人声",
+    "drums": "鼓",
+    "bass": "贝斯",
+    "guitar": "吉他",
+    "piano": "钢琴",
+    "other": "其他乐器",
+}
+
+
+def progress(percent, message):
+    print(f"{PROGRESS_PREFIX} {int(percent)} {message}", flush=True)
+
+
+def log(message):
+    print(f"##LOG {message}", flush=True)
+
+
+def run_ffmpeg(ffmpeg, source, target, sample_rate=44100):
+    """统一转成 44.1k / 16bit / 立体声 WAV。"""
+    command = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", source,
+        "-ac", "2", "-ar", str(sample_rate), "-c:a", "pcm_s16le",
+        target,
+    ]
+    progress(4, "解码音频…")
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return target
+
+
+def load_demucs(device):
+    from demucs.api import Separator
+
+    return Separator(model="htdemucs_6s", device=device, progress=False)
+
+
+def separate(separator, wav, stem_dir, wanted):
+    """分离并写出需要的声部，返回 {stem: path}。"""
+    import soundfile as sf
+
+    progress(12, "分离声部（Demucs htdemucs_6s）…")
+    origin, stems = separator.separate_audio_file(wav)
+    os.makedirs(stem_dir, exist_ok=True)
+    result = {}
+    total = len(stems)
+    for index, (name, audio) in enumerate(stems.items()):
+        if name not in wanted:
+            continue
+        path = os.path.join(stem_dir, f"{name}.wav")
+        # torchaudio 2.11 之后 save 要 torchcodec，这里直接用 soundfile 写
+        data = audio.detach().cpu().numpy()
+        sf.write(path, data.T, separator.samplerate, subtype="PCM_16")
+        result[name] = path
+        progress(12 + 18 * (index + 1) / max(1, total), f"写出 {STEM_LABEL.get(name, name)}")
+    return result
+
+
+_T5_PATCHED = False
+
+
+def install_t5_compat():
+    """MT3-PyTorch 自带的 T5 代码是老版 HF 的拷贝，调用 T5Block 时用 past_key_values；
+    新版 transformers 改名叫 past_key_value，这里做一次参数名兼容。"""
+    global _T5_PATCHED
+    if _T5_PATCHED:
+        return
+    import functools
+    import inspect
+
+    from transformers.models.t5 import modeling_t5
+
+    original = modeling_t5.T5Block.forward
+    parameters = inspect.signature(original).parameters
+    if "past_key_values" in parameters or "past_key_value" not in parameters:
+        _T5_PATCHED = True
+        return
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        if "past_key_values" in kwargs:
+            kwargs.setdefault("past_key_value", kwargs.pop("past_key_values"))
+        return original(self, *args, **kwargs)
+
+    modeling_t5.T5Block.forward = forward
+    _T5_PATCHED = True
+    log("已给 T5Block 打上 past_key_values 兼容补丁")
+
+
+def transcribe_midi(midi_wav, model, threads, device):
+    """调 mt3-infer 把一段音频转成 PrettyMIDI（它要的是 numpy 数组，不是路径）。"""
+    import librosa
+    import numpy as np
+    import torch
+
+    torch.set_num_threads(max(1, int(threads)))
+    from mt3_infer import transcribe
+
+    install_t5_compat()
+    audio, _ = librosa.load(midi_wav, sr=16000, mono=True)
+    audio = np.ascontiguousarray(audio, dtype=np.float32)
+    return transcribe(audio, sr=16000, model=model, device=device)
+
+
+def write_part_midi(midi, path):
+    """统一重写成 120 BPM / 480 PPQ 的 MIDI：把秒换算成 tick，
+    这样 Java 端读出来的时长、小节才对得上（引擎原生 MIDI 的 PPQ 是它自己的）。"""
+    import mido
+    import pretty_midi
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    midi.save(path)
+    pretty = pretty_midi.PrettyMIDI(path)
+    ticks_per_beat = 480
+    seconds_per_tick = 60.0 / 120.0 / ticks_per_beat
+
+    def to_tick(seconds):
+        return max(0, int(round(seconds / seconds_per_tick)))
+
+    out = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
+    for index, instrument in enumerate(pretty.instruments):
+        track = mido.MidiTrack()
+        track.append(mido.MetaMessage("track_name", name=f"track {index + 1}", time=0))
+        track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        channel = 9 if instrument.is_drum else (index % 15)
+        track.append(mido.Message("program_change", channel=channel,
+                                  program=max(0, min(127, instrument.program)), time=0))
+        events = []
+        for note in instrument.notes:
+            events.append((to_tick(note.start), 1, note.pitch, max(1, min(127, note.velocity))))
+            events.append((to_tick(max(note.end, note.start + 0.02)), 0, note.pitch, 0))
+        events.sort(key=lambda item: (item[0], item[1]))
+        now = 0
+        for tick, kind, pitch, velocity in events:
+            track.append(mido.Message("note_on" if kind else "note_off", channel=channel,
+                                      note=int(pitch), velocity=int(velocity),
+                                      time=max(0, tick - now)))
+            now = max(now, tick)
+        out.tracks.append(track)
+    out.save(path)
+    return path
+
+
+def describe_midi_file(path):
+    """mt3-infer 返回的是 mido.MidiFile，这里用 pretty_midi 读回来摊平成清单。"""
+    import pretty_midi
+
+    return describe_midi(pretty_midi.PrettyMIDI(path))
+
+
+def describe_midi(midi):
+    """把 PrettyMIDI 里的乐器摊平，给 Java 端做清单。"""
+    parts = []
+    for index, instrument in enumerate(getattr(midi, "instruments", [])):
+        if not instrument.notes:
+            continue
+        pitches = [int(note.pitch) for note in instrument.notes]
+        parts.append({
+            "index": index,
+            "program": int(getattr(instrument, "program", 0)) + 1,
+            "isDrum": bool(getattr(instrument, "is_drum", False)),
+            "name": str(getattr(instrument, "name", "") or ""),
+            "noteCount": len(instrument.notes),
+            "lowPitch": min(pitches),
+            "highPitch": max(pitches),
+        })
+    return parts
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--model", default="mr_mt3")
+    parser.add_argument("--stems", default="6")
+    parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--quality", default="standard")
+    parser.add_argument("--vocal", default="on")
+    parser.add_argument("--mode", default="stems", help="stems=逐声部扒谱，mix=整段一次扒")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--manifest", default="")
+    args = parser.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    started = time.time()
+    threads = args.threads if args.threads > 0 else max(1, (os.cpu_count() or 4) // 2)
+    device = "cpu"
+    if args.device in ("auto", "cuda"):
+        try:
+            import torch
+            if torch.cuda.is_available():
+                device = "cuda"
+        except Exception:
+            device = "cpu"
+    log(f"设备 {device}，线程 {threads}，模型 {args.model}，模式 {args.mode}")
+
+    manifest = {
+        "input": os.path.abspath(args.input),
+        "model": args.model,
+        "quality": args.quality,
+        "device": device,
+        "threads": threads,
+        "mode": args.mode,
+        "stems": {},
+        "tracks": [],
+        "seconds": 0.0,
+    }
+
+    wav = os.path.join(args.out, "_source.wav")
+    try:
+        run_ffmpeg(args.ffmpeg, args.input, wav)
+    except subprocess.CalledProcessError as error:
+        message = (error.stderr or b"").decode("utf-8", "replace")[-500:]
+        log("FFmpeg 解码失败：" + message)
+        print("##ERROR 解码失败，无法扒谱", flush=True)
+        return 2
+
+    import torch
+    torch.set_num_threads(max(1, threads))
+
+    # 1) 分离声部（可选）
+    wanted = []
+    if args.stems in ("2", "4", "6"):
+        wanted = {
+            "2": ["vocals", "other"],
+            "4": ["vocals", "drums", "bass", "other"],
+            "6": ["vocals", "drums", "bass", "guitar", "piano", "other"],
+        }[args.stems]
+    stem_paths = {}
+    if wanted:
+        try:
+            separator = load_demucs(device)
+            stem_paths = separate(separator, wav, os.path.join(args.out, "stems"), wanted)
+            manifest["stems"] = stem_paths
+            progress(32, "声部分离完成")
+        except Exception as error:
+            log("声部分离失败，退回整段扒谱：" + repr(error))
+            traceback.print_exc()
+            stem_paths = {}
+            wanted = []
+
+    mix_output = args.vocal != "on"
+    sources = []
+    if args.mode == "mix" or not stem_paths:
+        sources = [("mix", wav)]
+    else:
+        sources = [(name, path) for name, path in stem_paths.items()]
+
+    # 2) 逐段扒谱
+    tracks = []
+    total = max(1, len(sources))
+    for index, (name, path) in enumerate(sources):
+        base = 35 + int(55 * index / total)
+        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}…")
+        try:
+            midi = transcribe_midi(path, args.model, threads, device)
+        except Exception as error:
+            log(f"{name} 扒谱失败：{repr(error)}")
+            traceback.print_exc()
+            continue
+        midi_path = write_part_midi(midi, os.path.join(args.out, "midi", f"{name}.mid"))
+        parts = describe_midi_file(midi_path)
+        manifest["tracks"].append({
+            "source": name,
+            "label": STEM_LABEL.get(name, name),
+            "program": STEM_PROGRAM.get(name, 1),
+            "midi": midi_path,
+            "parts": parts,
+        })
+        log(f"{name}：{sum(part['noteCount'] for part in parts)} 个音，{len(parts)} 条乐器轨")
+        progress(base + int(40 / total), f"完成 {STEM_LABEL.get(name, name)}")
+        if midi_output_needed(name, args.vocal) and name == "vocals":
+            pass
+
+    # 3) 另存一份整段 MIDI（人声也算进去），给“总谱”用
+    if mix_output and stem_paths:
+        try:
+            progress(92, "整段兜底扒谱…")
+            midi = transcribe_midi(wav, args.model, threads, device)
+            path = write_part_midi(midi, os.path.join(args.out, "midi", "mix.mid"))
+            manifest["tracks"].append({
+                "source": "mix",
+                "label": "整段",
+                "program": 1,
+                "midi": path,
+                "parts": describe_midi_file(path),
+            })
+        except Exception as error:
+            log("整段扒谱失败：" + repr(error))
+
+    manifest["seconds"] = round(time.time() - started, 1)
+    manifest_path = args.manifest or os.path.join(args.out, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    progress(100, "完成")
+    return 0
+
+
+def midi_output_needed(name, vocal):
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(main())

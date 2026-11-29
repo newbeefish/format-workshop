@@ -7,7 +7,8 @@ import java.util.Set;
 enum Mode {
     IMAGE("图片转换", "换格式、改尺寸、压体积。", "添加你的图片", "拖入图片，或从电脑中选择", Formats.IMAGE),
     VIDEO("视频转换", "换封装、换编码、压缩体积。", "添加你的视频", "拖入视频，或从电脑中选择", Formats.VIDEO),
-    AUDIO("音频转换", "换格式；KGG / KGM / NCM / QMC 自动解密。", "添加你的音乐", "拖入音频或视频，也可从电脑中选择", audioInputs());
+    AUDIO("音频转换", "换格式；KGG / KGM / NCM / QMC 自动解密。", "添加你的音乐", "拖入音频或视频，也可从电脑中选择", audioInputs()),
+    SCORE("扒谱", "音频转 MIDI · 分声部 · 多轨乐器谱。", "添加要扒谱的音频", "拖入音频，自动分离人声/鼓/贝斯/吉他/钢琴并转成谱", audioInputs());
 
     /** 音频板块还能直接吃视频（抽音轨）和加密音乐容器。 */
     private static Set<String> audioInputs() {
@@ -40,6 +41,7 @@ enum Mode {
             case IMAGE -> "图片";
             case VIDEO -> "视频";
             case AUDIO -> "音频";
+            case SCORE -> "扒谱";
         };
     }
 
@@ -50,6 +52,8 @@ enum Mode {
             case VIDEO -> "支持的视频：mp4 / mkv / avi / mov / webm / flv / wmv / ts / m4v / mpg / mpeg / 3gp";
             case AUDIO -> "支持的音频：mp3 / wav / flac / m4a / ogg / opus / wma / ape，"
                     + "以及酷狗 KGG/KGM、网易云 NCM、QQ 音乐 QMC";
+            case SCORE -> "支持扒谱的音频：mp3 / wav / flac / m4a / ogg / opus / wma / ape，"
+                    + "以及酷狗 KGG/KGM、网易云 NCM、QQ 音乐 QMC（会先解密再扒谱）";
         };
     }
 
@@ -58,6 +62,7 @@ enum Mode {
             case IMAGE -> ImageFormat.values();
             case VIDEO -> VideoFormat.values();
             case AUDIO -> AudioFormat.values();
+            case SCORE -> new Object[0];
         };
     }
 
@@ -65,7 +70,7 @@ enum Mode {
         return switch (this) {
             case IMAGE -> ImageScale.values();
             case VIDEO -> VideoResolution.values();
-            case AUDIO -> null;
+            case AUDIO, SCORE -> null;
         };
     }
 
@@ -73,7 +78,7 @@ enum Mode {
         return switch (this) {
             case IMAGE -> "尺寸";
             case VIDEO -> "分辨率";
-            case AUDIO -> "";
+            case AUDIO, SCORE -> "";
         };
     }
 
@@ -82,6 +87,7 @@ enum Mode {
             case IMAGE -> ImageQuality.values();
             case VIDEO -> VideoQuality.values();
             case AUDIO -> AudioQuality.values();
+            case SCORE -> new Object[0];
         };
     }
 
@@ -90,6 +96,7 @@ enum Mode {
             case IMAGE -> "画质";
             case VIDEO -> "质量";
             case AUDIO -> "音质（仅 MP3）";
+            case SCORE -> "";
         };
     }
 

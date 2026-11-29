@@ -45,6 +45,7 @@ final class MainFrame extends JFrame {
     private final Path logsDirectory = this.rootDirectory.resolve("logs");
 
     private final Map<Mode, ConversionView> views = new EnumMap<>(Mode.class);
+    private ScoreView scoreView;
     private MiscView miscView;
     /** 顶上的「显卡 / CPU」开关。 */
     private final javax.swing.JToggleButton cpuToggle = new javax.swing.JToggleButton("CPU");
@@ -83,10 +84,15 @@ final class MainFrame extends JFrame {
         this.setLocationRelativeTo(null);
 
         for (Mode mode : Mode.values()) {
+            if (mode == Mode.SCORE) {
+                continue;
+            }
             ConversionView view = new ConversionView(mode, this.tools, this.rootDirectory, this::routeFiles);
             this.views.put(mode, view);
             this.cards.add(view, mode.name());
         }
+        this.scoreView = new ScoreView(this.rootDirectory, this.tools);
+        this.cards.add(this.scoreView.component(), "SCORE");
 
         this.miscView = new MiscView(this.rootDirectory, this::routeFiles);
         this.cards.add(this.miscView, "MISC");
@@ -95,7 +101,13 @@ final class MainFrame extends JFrame {
         this.updateCapabilities();
         this.outputFieldCaret();
         if (!initialFiles.isEmpty()) {
-            SwingUtilities.invokeLater(() -> this.views.get(this.activeMode).addPaths(initialFiles));
+            SwingUtilities.invokeLater(() -> {
+                if (this.activeMode == Mode.SCORE) {
+                    this.scoreView.addPaths(initialFiles);
+                } else {
+                    this.views.get(this.activeMode).addPaths(initialFiles);
+                }
+            });
         }
         SwingUtilities.invokeLater(() -> this.getRootPane().requestFocusInWindow());
         new Thread(RegistrySetup::ensureContextMenu, "registry-context-menu").start();
@@ -104,6 +116,11 @@ final class MainFrame extends JFrame {
         this.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent event) {
+                if (MainFrame.this.scoreView.isRunning()) {
+                    javax.swing.JOptionPane.showMessageDialog(MainFrame.this, "扒谱还在跑，先取消再退出。",
+                            "正在扒谱", javax.swing.JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
                 List<ConversionView> runningViews = MainFrame.this.views.values().stream()
                         .filter(ConversionView::isRunning).toList();
                 if (!runningViews.isEmpty()) {
@@ -189,7 +206,7 @@ final class MainFrame extends JFrame {
         logo.setAlignmentX(Component.LEFT_ALIGNMENT);
         panel.add(logo);
 
-        JLabel subtitle = new JLabel("Universal Converter 2.3.9");
+        JLabel subtitle = new JLabel("Universal Converter 2.4.0");
         subtitle.setForeground(UiKit.MUTED);
         subtitle.setFont(subtitle.getFont().deriveFont(11.0f));
         subtitle.setBorder(new EmptyBorder(10, 0, 6, 0));
@@ -271,6 +288,7 @@ final class MainFrame extends JFrame {
             case IMAGE -> "图片转换";
             case VIDEO -> "视频转换";
             case AUDIO -> "音频转换";
+            case SCORE -> "扒谱";
         };
     }
 
@@ -434,6 +452,14 @@ final class MainFrame extends JFrame {
     /** 别的板块认出来这批文件属于这个板块：切过去、加进队列、告诉用户一句。 */
     private void routeFiles(Mode mode, java.util.List<Path> paths, String message) {
         this.switchTo(mode);
+        if (mode == Mode.SCORE) {
+            this.scoreView.addPaths(paths);
+            if (message != null && !message.isBlank()) {
+                javax.swing.JOptionPane.showMessageDialog(this, message, "帮你认了一下文件",
+                        javax.swing.JOptionPane.INFORMATION_MESSAGE);
+            }
+            return;
+        }
         ConversionView view = this.views.get(mode);
         if (view == null) {
             return;
@@ -455,6 +481,12 @@ final class MainFrame extends JFrame {
     private void switchTo(Mode mode) {
         this.activeMode = mode;
         this.cardLayout.show(this.cards, mode.name());
+        if (mode == Mode.SCORE) {
+            this.headerTitle.setText(mode.title);
+            this.headerSubtitle.setText(mode.subtitle);
+            this.navItems.forEach((key, item) -> item.setActive(key == mode));
+            return;
+        }
         this.headerTitle.setText(mode.title);
         this.headerSubtitle.setText(mode.subtitle);
         this.navItems.forEach((key, item) -> item.setActive(key == mode));
@@ -545,6 +577,7 @@ final class MainFrame extends JFrame {
             dialog.dispose();
             this.tools = SystemCapabilities.detect();
             this.views.values().forEach(view -> view.engine().close());
+            this.scoreView.close();
             this.views.clear();
             this.navItems.clear();
             this.dispose();
