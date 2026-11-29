@@ -72,6 +72,13 @@ final class ScoreView extends JPanel implements BoardView {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     /** 当前这轮的引擎；取消要打到它头上，光改标志位杀不掉 python。 */
     private volatile ScoreEngine engine;
+    /** 界面上自己跑的秒表：跟引擎心跳无关，每秒刷新一次"已用时间"。 */
+    private final javax.swing.Timer clock = new javax.swing.Timer(1000, event -> refreshClock());
+    private long runStarted;
+    private String stageText = "";
+    private int lastPercent = -1;
+    private long percentStamp;
+    private double percentPerSecond;
     private volatile boolean running;
 
     ScoreView(Path rootDirectory, SystemCapabilities.Toolchain tools) {
@@ -620,6 +627,12 @@ final class ScoreView extends JPanel implements BoardView {
 
         this.running = true;
         this.cancelled.set(false);
+        this.runStarted = System.currentTimeMillis();
+        this.stageText = "准备中…";
+        this.lastPercent = -1;
+        this.percentPerSecond = 0;
+        this.progress.setStringPainted(true);
+        this.clock.start();
         this.logArea.setText("");
         this.startButton.setVisible(false);
         this.cancelButton.setVisible(true);
@@ -627,6 +640,36 @@ final class ScoreView extends JPanel implements BoardView {
         List<Path> files = new ArrayList<>(this.queue);
         new Thread(() -> this.runAll(files, output, quality, stems, mergeTo, threads, vocal, formats),
                 "score-runner").start();
+    }
+
+    /** 秒表：只负责“已用时间”，剩余时间用实测的百分比速度算，谁快谁慢都自适应。 */
+    private void refreshClock() {
+        if (!this.running) {
+            return;
+        }
+        long elapsed = System.currentTimeMillis() - this.runStarted;
+        String used = "已用 " + humanDuration(elapsed);
+        String rest = "";
+        if (this.lastPercent > 2 && this.lastPercent < 100 && this.percentPerSecond > 0.0005) {
+            long remainSeconds = Math.round((100 - this.lastPercent) / this.percentPerSecond);
+            if (remainSeconds > 0 && remainSeconds < 6 * 3600) {
+                rest = " · 预计还要 " + humanDuration(remainSeconds * 1000L);
+            }
+        }
+        String text = (this.stageText.isBlank() ? "扒谱中…" : this.stageText) + " · " + used + rest;
+        this.statusLabel.setText(text);
+        this.progress.setString(text);
+    }
+
+    private static String humanDuration(long millis) {
+        long seconds = Math.max(0, millis / 1000);
+        if (seconds < 60) {
+            return seconds + " 秒";
+        }
+        if (seconds < 3600) {
+            return (seconds / 60) + " 分 " + (seconds % 60) + " 秒";
+        }
+        return (seconds / 3600) + " 小时 " + ((seconds % 3600) / 60) + " 分";
     }
 
     private void runAll(List<Path> files, Path output, ScoreEngine.Quality quality, int stems, int mergeTo,
@@ -653,8 +696,8 @@ final class ScoreView extends JPanel implements BoardView {
                         (percent, message) -> {
                             SwingUtilities.invokeLater(() -> {
                                 this.model.setValueAt(message, row, 2);
+                                this.stageText = message;
                                 if (percent < 0) {
-                                    // 引擎说“超出预估了”：进度条切成不确定模式，光走动 + 报已用时间
                                     this.model.setValueAt("进行中", row, 3);
                                     if (!this.progress.isIndeterminate()) {
                                         this.progress.setIndeterminate(true);
@@ -664,10 +707,20 @@ final class ScoreView extends JPanel implements BoardView {
                                     if (this.progress.isIndeterminate()) {
                                         this.progress.setIndeterminate(false);
                                     }
+                                    long now = System.currentTimeMillis();
+                                    if (this.lastPercent >= 0 && percent > this.lastPercent
+                                            && now - this.percentStamp > 2000) {
+                                        double delta = (percent - this.lastPercent)
+                                                / Math.max(1.0, (now - this.percentStamp) / 1000.0);
+                                        // 平滑一下，避免单个跳变把估算带飞
+                                        this.percentPerSecond = this.percentPerSecond <= 0
+                                                ? delta : this.percentPerSecond * 0.6 + delta * 0.4;
+                                    }
+                                    this.lastPercent = percent;
+                                    this.percentStamp = now;
                                     this.progress.setValue(Math.min(100, percent));
                                     this.model.setValueAt(percent + "%", row, 3);
                                 }
-                                this.statusLabel.setText(message);
                             });
                         });
                 engine.logLines().forEach(this::appendLog);
@@ -715,7 +768,9 @@ final class ScoreView extends JPanel implements BoardView {
         this.engine = null;
         SwingUtilities.invokeLater(() -> {
             this.running = false;
+            this.clock.stop();
             this.progress.setIndeterminate(false);
+            this.progress.setStringPainted(false);
             this.startButton.setVisible(true);
             this.cancelButton.setVisible(false);
             this.cancelButton.setEnabled(true);

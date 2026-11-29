@@ -78,23 +78,12 @@ def human_duration(seconds):
 
 
 def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected):
-    """扒一个声部要几十分钟；每 5 秒按"预计耗时"线性推进并报剩余时间，不搞渐近曲线（看着像卡死）。"""
+    """整段转写期间只发"还活着"的心跳，不编造百分比；界面自己跑秒表显示已用时间。"""
     finished = threading.Event()
 
     def beat():
-        step_start = time.time()
-        cap = base + span - 1
-        while not finished.wait(5.0):
-            elapsed = time.time() - step_start
-            if expected > 0 and elapsed <= expected:
-                percent = base + int(span * 0.97 * elapsed / expected)
-                text = (f"{label} 扒谱中… 已用 {human_duration(elapsed)}"
-                        f"，预计还要 {human_duration(expected - elapsed)}")
-            else:
-                # 超出预估后不再假装有百分比：发 -1，界面切成不确定进度条，只报已用时间
-                percent = -1
-                text = f"{label} 扒谱中… 已用 {human_duration(elapsed)}（超出预估，还在跑）"
-            progress(percent, text)
+        while not finished.wait(15.0):
+            progress(-1, f"{label} 转写中（整段一次跑完，完成时才更新百分比）")
 
     thread = threading.Thread(target=beat, daemon=True)
     thread.start()
@@ -514,8 +503,7 @@ def main():
             per_stem = 45.0 + audio_seconds * factor
         else:
             per_stem = 600.0
-        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）"
-                       f" 预计 {human_duration(per_stem)}…")
+        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）")
         stem_started = time.time()
         try:
             # 注意：不要切成 30 秒窗口分次调用 —— 这个模型每次调用都有固定的自回归解码开销，
