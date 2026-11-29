@@ -77,20 +77,100 @@ def human_duration(seconds):
     return f"{seconds // 3600} 小时 {(seconds % 3600) // 60} 分"
 
 
+# 模型内部其实是"把整首歌切成 256 帧一段、一次性批量跑 generate"，而且 use_cache=False。
+# 这里换成分批 generate（每批几段），好处：
+#   1) 每批之间能报真实进度（一首歌 100 多段，进度能一格一格走）
+#   2) 顺手试 use_cache=True，不行就自动退回 False
+# MR-MT3 自带的 generate 是"每步都把整条已生成序列重新喂进 decoder"（没有 KV 缓存），
+# 1024 步 × 越来越长的序列 → 一首歌要跑好几分钟。这里换成带缓存的自定义循环：
+#   1) 打开 past_key_values，每步只喂 1 个新 token
+#   2) 每几步报一次真实进度（按已解码步数）
+_USE_CACHE = True
+EXPECTED_TOKENS_PER_SECOND = 2.5
+
+
+def generate_with_progress(adapter, inputs, max_length, base, span, label, started, audio_seconds):
+    """替换 adapter 里的 model.generate，带 KV 缓存 + 进度回调。"""
+    import torch
+
+    config = adapter.model.config
+    device = adapter.device_str
+    batch_size = inputs.shape[0]
+    expected_steps = max(40, min(max_length, int(max(1.0, audio_seconds) * EXPECTED_TOKENS_PER_SECOND)))
+    use_cache = _USE_CACHE
+
+    with torch.inference_mode():
+        inputs_embeds = adapter.model.proj(inputs)
+        encoder_outputs = adapter.model.encoder(inputs_embeds=inputs_embeds, return_dict=True)
+        hidden_states = encoder_outputs[0]
+
+        start_token = torch.ones((batch_size, 1), dtype=torch.long, device=device) \
+            * config.decoder_start_token_id
+        full = start_token
+        unfinished = torch.ones(batch_size, dtype=torch.long, device=device)
+        past = None
+        step = 0
+        for step in range(max_length):
+            step_input = full if (past is None or not use_cache) else full[:, -1:]
+            try:
+                out = adapter.model.decoder(input_ids=step_input, encoder_hidden_states=hidden_states,
+                                            past_key_values=past, use_cache=use_cache, return_dict=True)
+            except Exception as error:
+                if not use_cache:
+                    raise
+                log(f"KV 缓存不可用（{error!r}），退回无缓存")
+                use_cache = False
+                past = None
+                continue
+            past = getattr(out, "past_key_values", None) if use_cache else None
+            logits = adapter.model.lm_head(out[0])
+            next_tokens = torch.argmax(logits[:, -1, :].unsqueeze(1), dim=-1)
+            next_tokens = next_tokens * unfinished.unsqueeze(-1) \
+                + config.pad_token_id * (1 - unfinished.unsqueeze(-1))
+            finished = (next_tokens == config.eos_token_id).squeeze(-1)
+            unfinished[finished] = 0
+            full = torch.cat([full, next_tokens], dim=-1)
+            if step % 5 == 0:
+                progress(base + int(span * min(0.97, (step + 1) / expected_steps)),
+                         f"{label} 解码 {step + 1} 步（已用 {human_duration(time.time() - started)}）")
+            if unfinished.max() == 0:
+                break
+    log(f"{label} 解码 {step + 1} 步完成")
+    return full
+
 def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected):
-    """整段转写期间只发"还活着"的心跳，不编造百分比；界面自己跑秒表显示已用时间。"""
-    finished = threading.Event()
+    """给 adapter 装一个分批 generate 的 forward，每批之间报真实进度。"""
+    import types
+    import librosa
+    import numpy as np
+    import torch
 
-    def beat():
-        while not finished.wait(15.0):
-            progress(-1, f"{label} 转写中（整段一次跑完，完成时才更新百分比）")
+    torch.set_num_threads(max(1, int(threads)))
+    install_t5_compat()
+    audio, _ = librosa.load(path, sr=16000, mono=True)
+    audio = np.ascontiguousarray(audio, dtype=np.float32)
 
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
+    instance = get_model(model, device)
+    audio_seconds = len(audio) / 16000.0
+    original_forward = instance.forward
+    original_generate = instance.model.generate
+
+    def patched_forward(self, features):
+        inputs = features['inputs'].to(self.device_str)
+        outputs = generate_with_progress(self, inputs, 1024, base, span, label, started,
+                                         audio_seconds)
+        after_eos = torch.cumsum((outputs == self.model.config.eos_token_id).float(), dim=-1)
+        outputs = outputs - 3
+        outputs = torch.where(after_eos.bool(), -1, outputs)
+        outputs = outputs[:, 1:]
+        return {'tokens': outputs.cpu().numpy(), 'frame_times': features['frame_times']}
+
+    instance.forward = types.MethodType(patched_forward, instance)
     try:
-        return transcribe_midi(path, model, threads, device)
+        return instance.transcribe(audio, sr=16000)
     finally:
-        finished.set()
+        instance.forward = original_forward
+        instance.model.generate = original_generate
 
 
 def run_ffmpeg(ffmpeg, source, target, sample_rate=44100):
@@ -327,7 +407,8 @@ def transcribe_midi(midi_wav, model, threads, device):
     install_t5_compat()
     audio, _ = librosa.load(midi_wav, sr=16000, mono=True)
     audio = np.ascontiguousarray(audio, dtype=np.float32)
-    return get_model(model, device).transcribe(audio, sr=16000)
+    instance = get_model(model, device)
+    return instance.transcribe(audio, sr=16000)
 
 
 def write_part_midi(midi, path):
