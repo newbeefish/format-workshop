@@ -110,6 +110,34 @@ final class ScoreView extends JPanel implements BoardView {
         // 扒谱的算力由引擎自己挑（有 CUDA 就用），这里不用管
     }
 
+    /** 递归删目录，删不掉就算了。 */
+    private static void deleteTree(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (var stream = Files.walk(root)) {
+            stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (Exception ignored) {
+                    // 删不掉就留着
+                }
+            });
+        } catch (Exception ignored) {
+            // 目录可能已经被删了
+        }
+    }
+
+    Path currentOutputDirectory() {
+        return outputDirectory();
+    }
+
+    @Override
+    public Path outputDirectory() {
+        String text = this.outputField.getText().trim();
+        return text.isEmpty() ? this.rootDirectory.resolve("score") : Path.of(text);
+    }
+
     @Override
     public void close() {
         this.cancelled.set(true);
@@ -694,6 +722,7 @@ final class ScoreView extends JPanel implements BoardView {
             int threads, boolean vocal, List<String> formats) {
         int done = 0;
         int failed = 0;
+        Path lastWorkDir = null;
         for (int index = 0; index < files.size(); index++) {
             if (this.cancelled.get()) {
                 break;
@@ -705,6 +734,7 @@ final class ScoreView extends JPanel implements BoardView {
                 this.model.setValueAt("0%", row, 3);
             });
             Path workDir = output.resolve(safeName(source) + "_中间文件");
+            lastWorkDir = workDir;
             this.appendLog("开始：" + source.getFileName());
             long started = System.currentTimeMillis();
             try {
@@ -773,6 +803,8 @@ final class ScoreView extends JPanel implements BoardView {
                 done++;
             } catch (Exception exception) {
                 failed++;
+                // 失败的这一轮不要留下 <名字>_中间文件 之类的残渣
+                deleteTree(workDir);
                 String message = exception.getMessage() == null ? exception.toString() : exception.getMessage();
                 this.appendLog("失败：" + source.getFileName() + " → " + message);
                 SwingUtilities.invokeLater(() -> {
@@ -780,6 +812,9 @@ final class ScoreView extends JPanel implements BoardView {
                     this.model.setValueAt("—", row, 3);
                 });
             }
+        }
+        if (this.cancelled.get() && lastWorkDir != null) {
+            deleteTree(lastWorkDir);
         }
         int finished = done;
         int broken = failed;

@@ -611,6 +611,12 @@ final class MiscView extends JPanel {
         }
     }
 
+    /** 杂项板块当前的输出目录。 */
+    Path currentOutputDirectory() {
+        String text = this.outputField.getText().trim();
+        return text.isEmpty() ? this.rootDirectory.resolve("output") : Path.of(text);
+    }
+
     void addPaths(List<Path> paths) {
         if (this.running) {
             return;

@@ -156,6 +156,12 @@ final class ConversionView extends JPanel {
     }
 
     /** 主窗口切换「显卡 / CPU」时通知各板块。 */
+    /** 这个板块当前的输出目录（侧栏按钮用）。 */
+    Path currentOutputDirectory() {
+        String text = this.outputField.getText().trim();
+        return text.isEmpty() ? this.outputDirectory : Path.of(text);
+    }
+
     void setUseGpu(boolean useGpu) {
         this.useGpu = useGpu;
         this.updateOptionControls();

@@ -237,7 +237,7 @@ final class MainFrame extends JFrame {
         this.openOutputButton.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.openOutputButton.setMaximumSize(new Dimension(166, 38));
         this.openOutputButton.setPreferredSize(new Dimension(166, 38));
-        this.openOutputButton.addActionListener(event -> this.openDirectory(this.outputDirectory));
+        this.openOutputButton.addActionListener(event -> this.openDirectory(this.currentOutputDirectory()));
         panel.add(this.openOutputButton);
         panel.add(Box.createVerticalStrut(8));
 
@@ -471,6 +471,22 @@ final class MainFrame extends JFrame {
         }
     }
 
+    /** 杂项板块是不是当前显示的那张卡片（杂项不是 Mode 枚举，靠卡片名判断）。 */
+    private boolean miscPanelVisible() {
+        try {
+            java.awt.Component shown = null;
+            for (java.awt.Component child : this.cards.getComponents()) {
+                if (child.isVisible()) {
+                    shown = child;
+                    break;
+                }
+            }
+            return shown == this.miscView;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void switchToMisc() {
         this.cardLayout.show(this.cards, "MISC");
         this.headerTitle.setText("杂项处理");
@@ -506,6 +522,29 @@ final class MainFrame extends JFrame {
             this.engineLabel.setForeground(UiKit.DANGER);
             this.engineDotHost.setIcon(new UiKit.StatusDot(false));
         }
+    }
+
+    /** 侧栏「打开输出文件夹」：跟随当前板块自己的输出目录。 */
+    private Path currentOutputDirectory() {
+        try {
+            if (this.activeMode == Mode.SCORE && this.scoreView != null) {
+                Path dir = this.scoreView.currentOutputDirectory();
+                return dir == null ? this.outputDirectory : dir;
+            }
+            if (this.miscView != null && this.cards.getComponentCount() > 0
+                    && this.miscPanelVisible()) {
+                Path dir = this.miscView.currentOutputDirectory();
+                return dir == null ? this.outputDirectory : dir;
+            }
+            ConversionView view = this.activeView();
+            if (view != null) {
+                Path dir = view.currentOutputDirectory();
+                return dir == null ? this.outputDirectory : dir;
+            }
+        } catch (Exception ignored) {
+            // 输入框里不是合法路径就退回默认目录
+        }
+        return this.outputDirectory;
     }
 
     private ConversionView activeView() {

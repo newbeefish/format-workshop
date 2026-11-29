@@ -23,4 +23,9 @@ interface BoardView {
 
     /** 作为卡片加到 CardLayout 里。 */
     JComponent component();
+
+    /** 这个板块当前的输出目录（侧栏「打开输出文件夹」用）；没有就返回 null。 */
+    default Path outputDirectory() {
+        return null;
+    }
 }
