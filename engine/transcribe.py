@@ -24,6 +24,14 @@ import traceback
 
 PROGRESS_PREFIX = "##PROGRESS"
 
+# 引擎根目录：模型、torch 缓存都在这里（随安装包分发，不需要联网）
+ENGINE_ROOT = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("MT3_CHECKPOINT_DIR", os.path.join(ENGINE_ROOT, "models", "mt3"))
+os.environ.setdefault("TORCH_HOME", os.path.join(ENGINE_ROOT, "models", "torch"))
+os.environ.setdefault("HF_HOME", os.path.join(ENGINE_ROOT, "models", "hf"))
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
 # 各声部默认的 GM 音色（1 起，和 MIDI 的 program 差 1）
 STEM_PROGRAM = {
     "vocals": 54,   # Synth Voice（人声）
@@ -123,19 +131,40 @@ def install_t5_compat():
     log("已给 T5Block 打上 past_key_values 兼容补丁")
 
 
+_MODEL = None
+_MODEL_NAME = None
+
+
+def get_model(model, device):
+    """同一个进程里只加载一次权重（每个声部都重新加载会很慢）。"""
+    global _MODEL, _MODEL_NAME
+    if _MODEL is not None and _MODEL_NAME == model:
+        return _MODEL
+    from mt3_infer import load_model
+
+    checkpoint_dir = os.environ.get("MT3_CHECKPOINT_DIR", "")
+    log(f"加载模型 {model}（权重目录 {checkpoint_dir}）")
+    try:
+        _MODEL = load_model(model, device=device, auto_download=False)
+    except Exception as error:
+        raise RuntimeError(
+            f"加载 {model} 权重失败：{error}。引擎应自带 models/mt3/{model}/ 下的权重，"
+            "如果缺失请重装引擎文件（完整安装包已包含）") from error
+    _MODEL_NAME = model
+    return _MODEL
+
+
 def transcribe_midi(midi_wav, model, threads, device):
-    """调 mt3-infer 把一段音频转成 PrettyMIDI（它要的是 numpy 数组，不是路径）。"""
+    """调 mt3-infer 把一段音频转成 MIDI（它要的是 numpy 数组，不是路径）。"""
     import librosa
     import numpy as np
     import torch
 
     torch.set_num_threads(max(1, int(threads)))
-    from mt3_infer import transcribe
-
     install_t5_compat()
     audio, _ = librosa.load(midi_wav, sr=16000, mono=True)
     audio = np.ascontiguousarray(audio, dtype=np.float32)
-    return transcribe(audio, sr=16000, model=model, device=device)
+    return get_model(model, device).transcribe(audio, sr=16000)
 
 
 def write_part_midi(midi, path):
