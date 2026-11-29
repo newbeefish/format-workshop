@@ -58,6 +58,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
     private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
+    private final JCheckBox vocalAudioBox = new JCheckBox("导出纯净人声（WAV）", false);
     private final JCheckBox melodyBox = new JCheckBox("只要主旋律（单声部，适合认歌）", false);
     private final JCheckBox advancedBox = new JCheckBox("高级：跑完自己挑轨道（可试听 + 看频谱）", false);
     private final JCheckBox midBox = new JCheckBox("MIDI", true);
@@ -353,6 +354,10 @@ final class ScoreView extends JPanel implements BoardView {
         this.advancedBox.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.advancedBox.setOpaque(false);
         body.add(this.advancedBox);
+        body.add(Box.createVerticalStrut(6));
+        this.vocalAudioBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.vocalAudioBox.setOpaque(false);
+        body.add(this.vocalAudioBox);
         body.add(Box.createVerticalStrut(6));
         this.melodyBox.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.melodyBox.setOpaque(false);
@@ -822,6 +827,18 @@ final class ScoreView extends JPanel implements BoardView {
                             });
                         });
                 engine.logLines().forEach(this::appendLog);
+                // 勾了就单独导出一份纯净人声（Demucs 分离出来的 vocals 轨）
+                if (this.vocalAudioBox.isSelected()) {
+                    Path vocals = result.stems() == null ? null : result.stems().get("vocals");
+                    if (vocals != null && Files.isRegularFile(vocals)) {
+                        Path target = output.resolve(safeName(source) + "_人声.wav");
+                        Files.createDirectories(output);
+                        Files.copy(vocals, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        this.appendLog("人声已导出：" + target.getFileName());
+                    } else {
+                        this.appendLog("没有分离出人声：声部要选 2 / 4 / 6 才会做分离");
+                    }
+                }
                 Score score = result.toScore(mergeTo, vocal, this.melodyBox.isSelected());
                 if (this.advancedBox.isSelected()) {
                     java.util.List<Score.Part> pickedTracks = TrackPicker.pick(this, score, source, this.tools.ffmpeg());
@@ -834,6 +851,15 @@ final class ScoreView extends JPanel implements BoardView {
                     }
                 }
                 String baseName = safeName(source);
+                if (formats.isEmpty()) {
+                    this.appendLog("没勾任何谱面格式，只导出了人声");
+                    SwingUtilities.invokeLater(() -> {
+                        this.model.setValueAt("完成", row, 2);
+                        this.model.setValueAt("100%", row, 3);
+                    });
+                    done++;
+                    continue;
+                }
                 int exported = 0;
                 for (String extension : formats) {
                     Path target = output.resolve(baseName + "." + extension);
