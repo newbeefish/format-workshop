@@ -59,6 +59,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
     private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
     private final JCheckBox melodyBox = new JCheckBox("只要主旋律（单声部，适合认歌）", false);
+    private final JCheckBox advancedBox = new JCheckBox("高级：跑完自己挑轨道（可试听 + 看频谱）", false);
     private final JCheckBox midBox = new JCheckBox("MIDI", true);
     private final JCheckBox xmlBox = new JCheckBox("XML", true);
     private final JCheckBox abcBox = new JCheckBox("ABC", true);
@@ -165,8 +166,10 @@ final class ScoreView extends JPanel implements BoardView {
             if (!Files.isRegularFile(path)) {
                 continue;
             }
-            // 不是音频就别排队了（拖个 exe 进来以前会一路跑到 ffmpeg 才报错）
-            if (!Mode.SCORE.supports(MediaEngine.extension(path))) {
+            // 音频可以扒谱；MIDI 直接转格式（也允许进队列）
+            String extension = MediaEngine.extension(path);
+            boolean midi = "mid".equals(extension) || "midi".equals(extension);
+            if (!midi && !Mode.SCORE.supports(extension)) {
                 skipped++;
                 continue;
             }
@@ -347,6 +350,10 @@ final class ScoreView extends JPanel implements BoardView {
         body.add(this.row("声部", this.stemsBox, "决定要不要分离人声/鼓/贝斯"));
         body.add(Box.createVerticalStrut(8));
         body.add(this.row("合并轨道", this.mergeBox, "超过上限时按家族合并"));
+        this.advancedBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.advancedBox.setOpaque(false);
+        body.add(this.advancedBox);
+        body.add(Box.createVerticalStrut(6));
         this.melodyBox.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.melodyBox.setOpaque(false);
         body.add(this.melodyBox);
@@ -741,6 +748,44 @@ final class ScoreView extends JPanel implements BoardView {
             Path workDir = output.resolve(safeName(source) + "_中间文件");
             lastWorkDir = workDir;
             this.appendLog("开始：" + source.getFileName());
+            String sourceExtension = MediaEngine.extension(source);
+            boolean midiInput = "mid".equals(sourceExtension) || "midi".equals(sourceExtension);
+            if (midiInput) {
+                try {
+                    Score imported = Score.load(source);
+                    if (this.melodyBox.isSelected()) {
+                        imported = Melody.extract(imported);
+                    }
+                    if (this.advancedBox.isSelected()) {
+                        java.util.List<Score.Part> pickedTracks = TrackPicker.pick(this, imported, null, this.tools.ffmpeg());
+                        if (pickedTracks != null) {
+                            Score chosen = new Score();
+                            chosen.resolution = imported.resolution;
+                            chosen.bpm = imported.bpm;
+                            chosen.parts.addAll(pickedTracks);
+                            imported = chosen;
+                        }
+                    }
+                    String baseName = safeName(source);
+                    int exported = 0;
+                    for (String extension : formats) {
+                        Path target = output.resolve(baseName + "." + extension);
+                        ScoreExport.write(imported, target, baseName);
+                        exported++;
+                    }
+                    this.appendLog("导入 MIDI：" + imported.nonEmpty().size() + " 轨、"
+                            + imported.noteCount() + " 音，导出 " + exported + " 个文件");
+                    SwingUtilities.invokeLater(() -> {
+                        this.model.setValueAt("完成", row, 2);
+                        this.model.setValueAt("100%", row, 3);
+                    });
+                    done++;
+                } catch (Exception exception) {
+                    failed++;
+                    this.appendLog("导入失败：" + source.getFileName() + " → " + exception.getMessage());
+                }
+                continue;
+            }
             long started = System.currentTimeMillis();
             try {
                 ScoreEngine engine = new ScoreEngine(engineDirectory(), this.tools.ffmpeg());
@@ -778,6 +823,16 @@ final class ScoreView extends JPanel implements BoardView {
                         });
                 engine.logLines().forEach(this::appendLog);
                 Score score = result.toScore(mergeTo, vocal, this.melodyBox.isSelected());
+                if (this.advancedBox.isSelected()) {
+                    java.util.List<Score.Part> pickedTracks = TrackPicker.pick(this, score, source, this.tools.ffmpeg());
+                    if (pickedTracks != null) {
+                        Score chosen = new Score();
+                        chosen.resolution = score.resolution;
+                        chosen.bpm = score.bpm;
+                        chosen.parts.addAll(pickedTracks);
+                        score = chosen;
+                    }
+                }
                 String baseName = safeName(source);
                 int exported = 0;
                 for (String extension : formats) {
