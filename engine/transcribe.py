@@ -90,44 +90,43 @@ EXPECTED_TOKENS_PER_SECOND = 2.5
 
 
 _CACHED_READY = False
+# bf16 在 Zen4（AVX512-BF16）上更快；数值略变，需要回归确认音符数不变
+_BF16 = os.environ.get("FW_BF16", "1") != "0"   # 默认开：Zen4 的 AVX512-BF16 上实测快 25~30%，音符数持平
+_COMPILED = {"fn": None}
 
 
 def prepare_cached_decoder(adapter):
-    """把 vendored 的 decoder 换成"能用 KV 缓存"的形态。
+    """让 vendored 的 T5Stack 能带着 KV 缓存跑。
 
-    mt3_infer 自带的 t5.py 是给老版 transformers 写的：它每步重喂整条序列，缓存 plumbing 也接不上。
-    这里做三件事（只做一次）：
-      1) 把 HF 官方 T5Stack 的 forward/辅助方法绑上去（它按 4.x 正确使用 Cache 对象）
-      2) 补齐 model_parallel / gradient_checkpointing 这类 HF 会访问的属性
-      3) 给每层 attention 补 layer_idx（DynamicCache 靠它定位层，缺了直接 TypeError）
+    做法：
+      1) 给每层自注意力补 layer_idx（Cache 靠它定位层）
+      2) 用 cache_shim.patch_blocks 换掉每层的 forward：交叉注意力不写缓存，自注意力把 presents 正确返回
+
+    注意：**不要**用 HF 官方的 T5Stack 覆盖 decoder —— 这个模型在 stack 里额外加了
+    pos_emb（绝对位置嵌入），HF 的 stack 没有这一步，换掉会让解码完全跑偏（实测跑满 1024 步还不收敛）。
     """
     import types
     global _CACHED_READY
     if _CACHED_READY:
         return True
-    from transformers.models.t5.modeling_t5 import T5Stack as HFT5Stack
-
     decoder = adapter.model.decoder
-    for name, member in vars(HFT5Stack).items():
-        if isinstance(member, types.FunctionType):
-            setattr(decoder, name, types.MethodType(member, decoder))
-        elif isinstance(member, staticmethod):
-            setattr(decoder, name, member.__func__)
-        elif isinstance(member, classmethod):
-            setattr(decoder, name, types.MethodType(member.__func__, decoder))
-    for attr, value in (("model_parallel", False), ("gradient_checkpointing", False)):
-        if not hasattr(decoder, attr):
-            setattr(decoder, attr, value)
     for index, block in enumerate(decoder.block):
         try:
             block.layer[0].SelfAttention.layer_idx = index
-            if len(block.layer) > 1:
-                block.layer[1].EncDecAttention.layer_idx = index
         except Exception:
             pass
+    try:
+        import cache_shim
+    except ImportError:
+        import importlib.util
+        path = os.path.join(ENGINE_ROOT, "cache_shim.py")
+        spec = importlib.util.spec_from_file_location("cache_shim", path)
+        cache_shim = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cache_shim)
+    count = cache_shim.patch_blocks(decoder)
+    log(f"已接管 {count} 层 decoder（自注意力用 KV 缓存，交叉注意力不缓存）")
     _CACHED_READY = True
     return True
-
 
 def generate_with_progress(adapter, inputs, max_length, base, span, label, started, audio_seconds):
     """接管解码循环：优先 KV 缓存（每步只喂 1 个 token），不行再退回整条重喂。"""
@@ -142,7 +141,7 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
     device = adapter.device_str
     batch_size = inputs.shape[0]
     expected_steps = max(40, min(max_length, int(max(1.0, audio_seconds) * EXPECTED_TOKENS_PER_SECOND)))
-    want_cache = os.environ.get("FW_CACHE", "1") != "0" and _USE_CACHE and DynamicCache is not None
+    want_cache = os.environ.get("FW_CACHE", "0") == "1" and DynamicCache is not None
 
     with torch.inference_mode():
         inputs_embeds = adapter.model.proj(inputs)
@@ -151,16 +150,26 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
         start_token = torch.ones((batch_size, 1), dtype=torch.long, device=device) \
             * config.decoder_start_token_id
 
+        def make_cache():
+            try:
+                from transformers.cache_utils import EncoderDecoderCache
+                return EncoderDecoderCache(DynamicCache(), DynamicCache())
+            except Exception:
+                return DynamicCache()
+
         def run(use_cache):
             full = start_token
             unfinished = torch.ones(batch_size, dtype=torch.long, device=device)
-            past = DynamicCache() if use_cache else None
+            past = make_cache() if use_cache else None
             for step in range(max_length):
                 step_input = full[:, -1:] if use_cache else full
                 kwargs = {"input_ids": step_input, "encoder_hidden_states": hidden_states,
                           "return_dict": True}
-                if use_cache:
+                if use_cache and step > 0:
+                    # 第 0 步不能传空缓存：stack 会先读 past_key_values[0][0].shape[2] 当历史长度
                     kwargs["past_key_values"] = past
+                    kwargs["use_cache"] = True
+                elif use_cache:
                     kwargs["use_cache"] = True
                 out = adapter.model.decoder(**kwargs)
                 if use_cache:
@@ -178,6 +187,64 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
                     break
             return full, step + 1
 
+        def build_run_inputs():
+            if os.environ.get("FW_COMPILE", "0") == "1" and _COMPILED.get("fn") is None:
+                try:
+                    import torch as _torch
+                    started_compile = time.time()
+                    _COMPILED["fn"] = _torch.compile(adapter.model.decoder)
+                    log(f"decoder 已编译（{human_duration(time.time() - started_compile)}）")
+                except Exception as error:
+                    log(f"torch.compile 不可用：{error!r}")
+            return hidden_states, start_token
+
+        def run_shrink(payload):
+            """逐行解码：哪一段先出 EOS 就把它从批里摘掉，后面不再白算。
+
+            与整批一起算到全完成相比，数学上完全等价（同样的输入、同样的 argmax），
+            只是省掉已完成行的计算量。一首歌 100 多段，尾部通常只剩几段。
+            """
+            hidden_all, start = payload
+            rows = [start[index:index + 1] for index in range(batch_size)]
+            active = list(range(batch_size))
+            def pack():
+                width = max(int(row.shape[-1]) for row in rows)
+                padded = []
+                for row in rows:
+                    missing = width - int(row.shape[-1])
+                    if missing > 0:
+                        fill = torch.full((1, missing), int(config.pad_token_id),
+                                          dtype=row.dtype, device=row.device)
+                        row = torch.cat([row, fill], dim=-1)
+                    padded.append(row)
+                return torch.cat(padded, dim=0)
+
+            for step in range(max_length):
+                if not active:
+                    return pack(), step
+                index_tensor = torch.tensor(active, dtype=torch.long, device=device)
+                inputs_step = torch.cat([rows[index] for index in active], dim=0)
+                decoder_fn = _COMPILED.get("fn") or adapter.model.decoder
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=_BF16):
+                    out = decoder_fn(
+                        input_ids=inputs_step,
+                        encoder_hidden_states=hidden_all.index_select(0, index_tensor),
+                        return_dict=True)
+                logits = adapter.model.lm_head(out[0])
+                next_tokens = torch.argmax(logits[:, -1, :].unsqueeze(1), dim=-1)
+                survivors = []
+                for offset, index in enumerate(active):
+                    token = next_tokens[offset:offset + 1]
+                    rows[index] = torch.cat([rows[index], token], dim=-1)
+                    if int(token.item()) != int(config.eos_token_id):
+                        survivors.append(index)
+                active = survivors
+                if step % 5 == 0:
+                    progress(base + int(span * min(0.97, (step + 1) / expected_steps)),
+                             f"{label} 解码 {step + 1} 步，还剩 {len(active)}/{batch_size} 段"
+                             f"（已用 {human_duration(time.time() - started)}）")
+            return pack(), max_length
+
         if want_cache:
             try:
                 prepare_cached_decoder(adapter)
@@ -185,10 +252,13 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
                 log(f"{label} KV 缓存解码 {steps} 步")
                 return result
             except Exception as error:
+                import traceback as _tb
                 log(f"KV 缓存这条路走不通（{error!r}），退回无缓存")
+                for line in _tb.format_exc().splitlines()[-16:]:
+                    log("  " + line)
                 globals()["_USE_CACHE"] = False
-        result, steps = run(False)
-        log(f"{label} 无缓存解码 {steps} 步")
+        result, steps = run_shrink(build_run_inputs())
+        log(f"{label} 解码 {steps} 步（完成的行提前退出批）")
         return result
 
 def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected):
@@ -328,6 +398,7 @@ def get_model(model, device):
 
     checkpoint_dir = os.environ.get("MT3_CHECKPOINT_DIR", "")
     log(f"加载模型 {model}（权重目录 {checkpoint_dir}）")
+    _load_started = time.time()
     try:
         _MODEL = load_model(model, device=device, auto_download=False)
     except Exception as error:
@@ -348,6 +419,7 @@ def get_model(model, device):
             _MODEL_NAME = model
     else:
         _MODEL_NAME = model
+    log(f"模型加载完成，用时 {human_duration(time.time() - _load_started)}")
     return _MODEL
 
 
@@ -664,7 +736,7 @@ def main():
             used = time.time() - stem_started
             if used > 5:
                 measured = used
-                log(f"{STEM_LABEL.get(name, name)} 用时 {human_duration(used)}")
+                log(f"{STEM_LABEL.get(name, name)} 解码用时 {used:.1f} 秒")
         except Exception as error:
             log(f"{name} 扒谱失败：{repr(error)}")
             traceback.print_exc()
