@@ -77,18 +77,26 @@ def human_duration(seconds):
     return f"{seconds // 3600} 小时 {(seconds % 3600) // 60} 分"
 
 
-def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started):
-    """扒一个声部可能要几十分钟，期间每 5 秒报一次进度和已用时间，免得看起来像卡死。"""
+def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected):
+    """扒一个声部要几十分钟；每 5 秒按"预计耗时"线性推进并报剩余时间，不搞渐近曲线（看着像卡死）。"""
     finished = threading.Event()
 
     def beat():
-        tick = 0
+        step_start = time.time()
+        cap = base + span - 1
         while not finished.wait(5.0):
-            tick += 1
-            # 渐近曲线：前几分钟涨得快，后面慢慢挪，最多到本段的 95%
-            ratio = 1.0 - math.exp(-tick / 30.0)
-            percent = min(base + int(span * 0.95 * ratio), base + span - 1)
-            progress(percent, f"{label} 扒谱中… 已用 {human_duration(time.time() - started)}")
+            elapsed = time.time() - step_start
+            if expected > 0 and elapsed <= expected:
+                percent = base + int(span * 0.97 * elapsed / expected)
+                text = (f"{label} 扒谱中… 已用 {human_duration(elapsed)}"
+                        f"，预计还要 {human_duration(expected - elapsed)}")
+            else:
+                # 超出预估：每 15 秒再挪 1%，同时老实说“比预估久”
+                overrun = elapsed - expected if expected > 0 else elapsed
+                percent = base + int(span * 0.97) + int(overrun / 15)
+                text = (f"{label} 扒谱中… 已用 {human_duration(elapsed)}"
+                        f"（比预估久一点，还在跑）")
+            progress(min(percent, cap), text)
 
     thread = threading.Thread(target=beat, daemon=True)
     thread.start()
@@ -341,6 +349,20 @@ def main():
     import torch
     torch.set_num_threads(max(1, threads))
 
+    # 量一下时长，按"每段音频要多少倍实时"估算；第一个声部跑完用实测值校正
+    audio_seconds = 0.0
+    try:
+        import soundfile as sf
+        audio_seconds = float(sf.info(wav).duration)
+    except Exception as error:
+        log(f"读时长失败（不影响扒谱）：{error!r}")
+    # 实测（Ryzen 9600X / 12 线程 / MR-MT3）：60 秒音频约 137 秒，其中约 45 秒是加载权重，其余约 1.2 倍时长
+    factor = 1.2
+    measured = None
+    if audio_seconds > 0:
+        log(f"音频时长 {human_duration(audio_seconds)}，"
+            f"单声部预计约 {human_duration(45 + audio_seconds * factor)}")
+
     # 1) 分离声部（可选）
     wanted = []
     if args.stems in ("2", "4", "6"):
@@ -374,11 +396,24 @@ def main():
     total = max(1, len(sources))
     for index, (name, path) in enumerate(sources):
         base = 35 + int(55 * index / total)
-        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）…")
+        if measured is not None:
+            per_stem = measured
+        elif audio_seconds > 0:
+            per_stem = 45.0 + audio_seconds * factor
+        else:
+            per_stem = 600.0
+        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）"
+                       f" 预计 {human_duration(per_stem)}…")
+        stem_started = time.time()
         try:
             midi = transcribe_with_heartbeat(path, args.model, threads, device,
                                              base, int(55 * 1.0 / total) + 8,
-                                             STEM_LABEL.get(name, name), started)
+                                             STEM_LABEL.get(name, name), started, per_stem)
+            # 用这一段的实测倍率校正后面的估算
+            used = time.time() - stem_started
+            if used > 5:
+                measured = used
+                log(f"{STEM_LABEL.get(name, name)} 用时 {human_duration(used)}")
         except Exception as error:
             log(f"{name} 扒谱失败：{repr(error)}")
             traceback.print_exc()
