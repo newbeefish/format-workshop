@@ -224,6 +224,11 @@ res\cn\gkkstudio\     图标、KGM 掩码表
 installer-input\      打包输入：jar、tools\、LICENSE、使用说明.txt
 ```
 
+### 安装器
+
+安装包是**自己做**的：C# 自解压外壳（99 KB）+ Java/FlatLaf 紫色向导，单文件 601 MB，双击一路到底。
+详细设计与构建方式见 [installer/README.md](installer/README.md)。
+
 ### 解密与转换是怎么实现的
 
 三种方式，**除 FFmpeg 外全部随安装包内置，不需要联网下载，也不需要另外装任何东西**：
