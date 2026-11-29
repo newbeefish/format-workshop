@@ -58,6 +58,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
     private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
+    private final JCheckBox melodyBox = new JCheckBox("只要主旋律（单声部，适合认歌）", false);
     private final JCheckBox midBox = new JCheckBox("MIDI", true);
     private final JCheckBox xmlBox = new JCheckBox("XML", true);
     private final JCheckBox abcBox = new JCheckBox("ABC", true);
@@ -346,6 +347,10 @@ final class ScoreView extends JPanel implements BoardView {
         body.add(this.row("声部", this.stemsBox, "决定要不要分离人声/鼓/贝斯"));
         body.add(Box.createVerticalStrut(8));
         body.add(this.row("合并轨道", this.mergeBox, "超过上限时按家族合并"));
+        this.melodyBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.melodyBox.setOpaque(false);
+        body.add(this.melodyBox);
+        body.add(Box.createVerticalStrut(6));
         body.add(Box.createVerticalStrut(8));
         body.add(this.row("线程数", this.threadsSpinner, "CPU 线程越多越快（建议核心数一半）"));
         body.add(Box.createVerticalStrut(10));
@@ -772,7 +777,7 @@ final class ScoreView extends JPanel implements BoardView {
                             });
                         });
                 engine.logLines().forEach(this::appendLog);
-                Score score = result.toScore(mergeTo, vocal);
+                Score score = result.toScore(mergeTo, vocal, this.melodyBox.isSelected());
                 String baseName = safeName(source);
                 int exported = 0;
                 for (String extension : formats) {

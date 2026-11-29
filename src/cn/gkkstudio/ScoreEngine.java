@@ -204,7 +204,32 @@ final class ScoreEngine {
     record Result(Map<String, Path> stems, List<Track> tracks, double seconds) {
 
         /** 把各声部 MIDI 合成一张谱；{@code mergeTo <= 0} 表示不合并。 */
-        Score toScore(int mergeTo, boolean includeVocals) {
+        /** 带主旋律开关的版本：melodyOnly 时压成一条单声部旋律。 */
+    Score toScore(int mergeTo, boolean includeVocals, boolean melodyOnly) {
+        Score score = toScore(mergeTo, includeVocals);
+        if (!melodyOnly) {
+            return score;
+        }
+        // 有人声轨就只从人声轨里抽旋律（人声通常就是主旋律），否则从整首里抽
+        Score source = score;
+        List<Score.Part> vocals = new ArrayList<>();
+        for (Score.Part part : score.parts) {
+            if (part.name != null && part.name.startsWith("人声")) {
+                vocals.add(part);
+            }
+        }
+        if (!vocals.isEmpty()) {
+            Score onlyVocals = new Score();
+            onlyVocals.resolution = score.resolution;
+            onlyVocals.bpm = score.bpm;
+            onlyVocals.parts.addAll(vocals);
+            source = onlyVocals;
+        }
+        Score melody = Melody.extract(source);
+        return melody.parts.isEmpty() ? score : melody;
+    }
+
+    Score toScore(int mergeTo, boolean includeVocals) {
             Score score = new Score();
             score.resolution = 480;
             List<Track> kept = new ArrayList<>();
@@ -220,19 +245,39 @@ final class ScoreEngine {
                 kept.add(new Track("other", "其他（已合并）", 49, null, 0));
             }
             for (Track track : kept) {
-                Score.Part part = new Score.Part(track.label(), track.program());
-                if (track.midi() != null) {
-                    try {
-                        Score single = Score.load(track.midi());
-                        for (Score.Part source : single.parts) {
-                            part.notes.addAll(source.notes);
-                        }
-                    } catch (Exception exception) {
-                        continue;
-                    }
+                if (track.midi() == null) {
+                    continue;
                 }
-                if (!part.notes.isEmpty()) {
-                    score.parts.add(part);
+                Score single;
+                try {
+                    single = Score.load(track.midi());
+                } catch (Exception exception) {
+                    continue;
+                }
+                if (single.parts.isEmpty()) {
+                    continue;
+                }
+                // MT3 在同一段里常常识别出多种乐器（钢琴/吉他/贝斯/鼓…）。
+                // 以前是把它们全并成声部那一条 Part，音色取声部默认值（多数是钢琴），
+                // 于是"什么乐器都变钢琴"。现在每个乐器各留一条，音色号原样保留。
+                if (single.parts.size() == 1) {
+                    Score.Part source = single.parts.get(0);
+                    Score.Part part = new Score.Part(track.label(), source.program);
+                    part.isDrum = source.isDrum;
+                    part.notes.addAll(source.notes);
+                    if (!part.notes.isEmpty()) {
+                        score.parts.add(part);
+                    }
+                    continue;
+                }
+                for (Score.Part source : single.parts) {
+                    String label = track.label() + " · " + InstrumentTable.displayName(source.program);
+                    Score.Part part = new Score.Part(label, source.program);
+                    part.isDrum = source.isDrum;
+                    part.notes.addAll(source.notes);
+                    if (!part.notes.isEmpty()) {
+                        score.parts.add(part);
+                    }
                 }
             }
             score.sortNotes();

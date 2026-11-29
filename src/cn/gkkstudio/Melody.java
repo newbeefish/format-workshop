@@ -1,0 +1,141 @@
+package cn.gkkstudio;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * 从一张多声部谱里抽一条"主旋律"（单声部）。
+ *
+ * 思路很简单，但对"想认出这首歌"够用：按时间顺序扫，同一起点取最高的音（旋律一般在最上面），
+ * 重叠的伴奏音丢掉；太短的碎音也丢，减少 MT3 的噪点。
+ * 音高单位是 tick（{@link Score.Note#start()} / {@link Score.Note#duration()}）。
+ */
+final class Melody {
+
+    /** 太短的音直接丢（秒）。 */
+    private static final double MIN_LENGTH_SECONDS = 0.08;
+    /** 允许的轻微重叠（秒）。 */
+    private static final double TOLERANCE_SECONDS = 0.05;
+    /** 同一个 60ms 窗口里只留最高的那个音（琶音/装饰音不当作旋律）。 */
+    private static final double ONSET_WINDOW_SECONDS = 0.06;
+
+    // 常用音色（GM 编号从 0 开始）
+    private static final int VIOLIN = 40;
+    private static final int CELLO = 42;
+    private static final int FLUTE = 73;
+
+    private Melody() {
+    }
+
+    /** 抽主旋律；抽不出来就原样返回。 */
+    static Score extract(Score score) {
+        double secondsPerTick = secondsPerTick(score);
+        long minLength = Math.max(1, Math.round(MIN_LENGTH_SECONDS / Math.max(secondsPerTick, 1e-9)));
+        long tolerance = Math.max(1, Math.round(TOLERANCE_SECONDS / Math.max(secondsPerTick, 1e-9)));
+
+        List<Score.Note> candidates = new ArrayList<>();
+        for (Score.Part part : score.parts) {
+            if (part.isDrum) {
+                continue;
+            }
+            for (Score.Note note : part.notes) {
+                if (note.duration() >= minLength) {
+                    candidates.add(note);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return score;
+        }
+        // 起点靠前的优先；同起点取更高的音
+        candidates.sort(Comparator.comparingLong(Score.Note::start)
+                .thenComparing(Comparator.comparingInt(Score.Note::pitch).reversed()));
+
+        long window = Math.max(1, Math.round(ONSET_WINDOW_SECONDS / Math.max(secondsPerTick, 1e-9)));
+
+        // 第一遍：同一个 60ms 窗口里只保留最高的音
+        List<Score.Note> pick = new ArrayList<>();
+        long windowEnd = -1;
+        int windowBest = -1;
+        for (Score.Note note : candidates) {
+            if (note.start() >= windowEnd) {
+                if (windowBest >= 0) {
+                    pick.add(candidates.get(windowBest));
+                }
+                windowEnd = note.start() + window;
+                windowBest = candidates.indexOf(note);
+            } else if (windowBest >= 0 && note.pitch() > candidates.get(windowBest).pitch()) {
+                windowBest = candidates.indexOf(note);
+            }
+        }
+        if (windowBest >= 0) {
+            pick.add(candidates.get(windowBest));
+        }
+        pick.sort(Comparator.comparingLong(Score.Note::start));
+
+        // 第二遍：按时间铺开，重叠的丢掉
+        List<Score.Note> melody = new ArrayList<>();
+        long lastEnd = -1;
+        for (Score.Note note : pick) {
+            if (note.start() + tolerance < lastEnd) {
+                continue;
+            }
+            melody.add(note);
+            lastEnd = Math.max(lastEnd, note.start() + note.duration());
+        }
+
+        // 第三遍：剔掉比中位音高低一个八度以上的音（那些通常是贝斯的残留）
+        if (melody.size() > 8) {
+            List<Integer> pitches = new ArrayList<>();
+            for (Score.Note note : melody) {
+                pitches.add(note.pitch());
+            }
+            pitches.sort(Comparator.naturalOrder());
+            int median = pitches.get(pitches.size() / 2);
+            List<Score.Note> filtered = new ArrayList<>();
+            for (Score.Note note : melody) {
+                if (note.pitch() >= median - 14) {
+                    filtered.add(note);
+                }
+            }
+            if (filtered.size() >= 4) {
+                melody = filtered;
+            }
+        }
+        if (melody.isEmpty()) {
+            return score;
+        }
+
+        Score result = new Score();
+        result.resolution = score.resolution;
+        result.bpm = score.bpm;
+        Score.Part part = new Score.Part("主旋律", guessProgram(melody));
+        part.notes.addAll(melody);
+        result.parts.add(part);
+        result.sortNotes();
+        return result;
+    }
+
+    private static double secondsPerTick(Score score) {
+        int resolution = score.resolution > 0 ? score.resolution : 480;
+        double bpm = score.bpm > 0 ? score.bpm : 120;
+        return 60.0 / (bpm * resolution);
+    }
+
+    /** 按音域猜个不难听的音色：高音区长笛，中音区小提琴，低音区大提琴。 */
+    private static int guessProgram(List<Score.Note> notes) {
+        int total = 0;
+        for (Score.Note note : notes) {
+            total += note.pitch();
+        }
+        double average = total / (double) notes.size();
+        if (average >= 72) {
+            return FLUTE;
+        }
+        if (average >= 57) {
+            return VIOLIN;
+        }
+        return CELLO;
+    }
+}
