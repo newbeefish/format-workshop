@@ -243,11 +243,77 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
                              f"（已用 {human_duration(time.time() - started)}）")
             return pack(), max_length
 
+        def run_cached_compact(payload):
+            """带 KV 缓存 + 完成行压实：某些段先出 EOS 就从批里摘掉（同时裁缓存），
+            后面只剩几段时每步只算这几段，不再陪着凑数的段一起空跑。
+            """
+            hidden_all, start = payload
+            encoder_states = hidden_all
+            rows = start
+            alive = list(range(batch_size))
+            finished_rows = [None] * batch_size
+            cache = make_cache()
+            compacted = False
+            step = 0
+            for step in range(max_length):
+                if not alive:
+                    break
+                out = adapter.model.decoder(
+                    input_ids=rows if step == 0 else rows[:, -1:],
+                    encoder_hidden_states=encoder_states,
+                    past_key_values=cache,
+                    use_cache=True,
+                    return_dict=True)
+                returned = getattr(out, "past_key_values", None)
+                if returned is not None and hasattr(returned, "update"):
+                    cache = returned
+                logits = adapter.model.lm_head(out[0])[:, -1, :]
+                next_tokens = torch.argmax(logits.unsqueeze(1), dim=-1)
+                rows = torch.cat([rows, next_tokens], dim=-1)
+                done = (next_tokens.squeeze(-1) == int(config.eos_token_id)).tolist()
+                if any(done):
+                    keep = [index for index, flag in enumerate(done) if not flag]
+                    for index, flag in enumerate(done):
+                        if flag:
+                            finished_rows[alive[index]] = rows[index].unsqueeze(0)
+                    if keep:
+                        keep_tensor = torch.tensor(keep, dtype=torch.long, device=rows.device)
+                        rows = rows.index_select(0, keep_tensor)
+                        encoder_states = encoder_states.index_select(0, keep_tensor)
+                        for holder in (cache.self_attention_cache, cache.cross_attention_cache):
+                            for layer_idx in range(len(holder.key_cache)):
+                                if holder.key_cache[layer_idx] is not None:
+                                    holder.key_cache[layer_idx] = holder.key_cache[layer_idx]                                         .index_select(0, keep_tensor)
+                                if holder.value_cache[layer_idx] is not None:
+                                    holder.value_cache[layer_idx] = holder.value_cache[layer_idx]                                         .index_select(0, keep_tensor)
+                        alive = [alive[index] for index in keep]
+                        compacted = True
+                    else:
+                        alive = []
+                if step % 5 == 0:
+                    progress(base + int(span * min(0.97, (step + 1) / expected_steps)),
+                             f"{label} 解码 {step + 1} 步，还剩 {len(alive)}/{batch_size} 段"
+                             f"（已用 {human_duration(time.time() - started)}）")
+            for index, alive_index in enumerate(alive):
+                finished_rows[alive_index] = rows[index].unsqueeze(0)
+            width = max(int(row.shape[-1]) for row in finished_rows if row is not None)
+            packed = []
+            for row in finished_rows:
+                if row is None:
+                    row = start[0:1]
+                missing = width - int(row.shape[-1])
+                if missing > 0:
+                    fill = torch.full((1, missing), int(config.pad_token_id),
+                                      dtype=row.dtype, device=row.device)
+                    row = torch.cat([row, fill], dim=-1)
+                packed.append(row)
+            return torch.cat(packed, dim=0), step + 1
+
         if want_cache:
             try:
                 prepare_cached_decoder(adapter)
-                result, steps = run(True)
-                log(f"{label} KV 缓存解码 {steps} 步")
+                result, steps = run_cached_compact(build_run_inputs())
+                log(f"{label} KV 缓存解码 {steps} 步（完成段已压实）")
                 return result
             except Exception as error:
                 import traceback as _tb
