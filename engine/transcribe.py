@@ -91,7 +91,10 @@ EXPECTED_TOKENS_PER_SECOND = 2.5
 
 _CACHED_READY = False
 # bf16 在 Zen4（AVX512-BF16）上更快；数值略变，需要回归确认音符数不变
-_BF16 = os.environ.get("FW_BF16", "1") != "0"   # 默认开：Zen4 的 AVX512-BF16 上实测快 25~30%，音符数持平
+_CACHE_ON = os.environ.get("FW_CACHE", "1") == "1"
+# 有 KV 缓存时每步只算 1 个 token，bf16 不提速还会累积漂移 -> 用 fp32；
+# 没有缓存时整条重喂，bf16 能快约 30% -> 用 bf16。
+_BF16 = os.environ.get("FW_BF16", "0" if _CACHE_ON else "1") != "0"
 _COMPILED = {"fn": None}
 try:
     import torch as _torch_init
@@ -101,16 +104,11 @@ except Exception:
 
 
 def prepare_cached_decoder(adapter):
-    """让 vendored 的 T5Stack 能带着 KV 缓存跑。
+    """给每层注意力补 layer_idx（Cache 靠它定位层）。
 
-    做法：
-      1) 给每层自注意力补 layer_idx（Cache 靠它定位层）
-      2) 用 cache_shim.patch_blocks 换掉每层的 forward：交叉注意力不写缓存，自注意力把 presents 正确返回
-
-    注意：**不要**用 HF 官方的 T5Stack 覆盖 decoder —— 这个模型在 stack 里额外加了
-    pos_emb（绝对位置嵌入），HF 的 stack 没有这一步，换掉会让解码完全跑偏（实测跑满 1024 步还不收敛）。
+    vendored 的 t5.py 已经改成能接 Cache 对象（past_key_value 参数名、解包偏移、
+    get_seq_length 取历史长度），所以这里不再需要 shim。
     """
-    import types
     global _CACHED_READY
     if _CACHED_READY:
         return True
@@ -120,18 +118,14 @@ def prepare_cached_decoder(adapter):
             block.layer[0].SelfAttention.layer_idx = index
         except Exception:
             pass
-    try:
-        import cache_shim
-    except ImportError:
-        import importlib.util
-        path = os.path.join(ENGINE_ROOT, "cache_shim.py")
-        spec = importlib.util.spec_from_file_location("cache_shim", path)
-        cache_shim = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cache_shim)
-    count = cache_shim.patch_blocks(decoder)
-    log(f"已接管 {count} 层 decoder（自注意力用 KV 缓存，交叉注意力不缓存）")
+        try:
+            block.layer[1].EncDecAttention.layer_idx = index
+        except Exception:
+            pass
+    log("decoder 已就绪：自注意力 / 交叉注意力都走 EncoderDecoderCache")
     _CACHED_READY = True
     return True
+
 
 def generate_with_progress(adapter, inputs, max_length, base, span, label, started, audio_seconds):
     """接管解码循环：优先 KV 缓存（每步只喂 1 个 token），不行再退回整条重喂。"""
@@ -146,7 +140,7 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
     device = adapter.device_str
     batch_size = inputs.shape[0]
     expected_steps = max(40, min(max_length, int(max(1.0, audio_seconds) * EXPECTED_TOKENS_PER_SECOND)))
-    want_cache = os.environ.get("FW_CACHE", "0") == "1" and DynamicCache is not None
+    want_cache = _CACHE_ON and DynamicCache is not None
 
     with torch.inference_mode():
         # 只有 decoder 走 bf16：编码器也上 bf16 实测会掉音符（243 → 225，-7%），不划算
@@ -157,11 +151,8 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
             * config.decoder_start_token_id
 
         def make_cache():
-            try:
-                from transformers.cache_utils import EncoderDecoderCache
-                return EncoderDecoderCache(DynamicCache(), DynamicCache())
-            except Exception:
-                return DynamicCache()
+            from transformers.cache_utils import EncoderDecoderCache
+            return EncoderDecoderCache(DynamicCache(), DynamicCache())
 
         def run(use_cache):
             full = start_token
@@ -171,15 +162,16 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
                 step_input = full[:, -1:] if use_cache else full
                 kwargs = {"input_ids": step_input, "encoder_hidden_states": hidden_states,
                           "return_dict": True}
-                if use_cache and step > 0:
-                    # 第 0 步不能传空缓存：stack 会先读 past_key_values[0][0].shape[2] 当历史长度
+                if use_cache:
+                    # 第 0 步也要传（空）缓存，否则位置 0 的 K/V 不会进 cache
                     kwargs["past_key_values"] = past
-                    kwargs["use_cache"] = True
-                elif use_cache:
                     kwargs["use_cache"] = True
                 out = adapter.model.decoder(**kwargs)
                 if use_cache:
-                    past = out.past_key_values
+                    # Cache 对象是原地更新的，保持同一个对象；只有返回的也是 Cache 时才替换
+                    returned = getattr(out, "past_key_values", None)
+                    if returned is not None and hasattr(returned, "update"):
+                        past = returned
                 logits = adapter.model.lm_head(out[0])
                 next_tokens = torch.argmax(logits[:, -1, :].unsqueeze(1), dim=-1)
                 next_tokens = next_tokens * unfinished.unsqueeze(-1) \
