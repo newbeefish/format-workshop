@@ -81,6 +81,8 @@ final class ScoreView extends JPanel implements BoardView {
         this.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
         this.add(buildMain(), BorderLayout.CENTER);
         this.add(buildSettings(), BorderLayout.EAST);
+        // 整个板块都能接拖放（之前只有别的板块能拖，扒谱板块拖进来没反应）
+        this.setTransferHandler(new DropHandler());
     }
 
     // ------------------------------------------------------------------ 接口
@@ -138,6 +140,41 @@ final class ScoreView extends JPanel implements BoardView {
         }
     }
 
+    /** 接住拖进来的文件/文件夹。 */
+    private final class DropHandler extends javax.swing.TransferHandler {
+
+        @Override
+        public boolean canImport(TransferSupport support) {
+            return support.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor)
+                    && !ScoreView.this.running;
+        }
+
+        @Override
+        public boolean importData(TransferSupport support) {
+            try {
+                @SuppressWarnings("unchecked")
+                List<java.io.File> files = (List<java.io.File>) support.getTransferable()
+                        .getTransferData(java.awt.datatransfer.DataFlavor.javaFileListFlavor);
+                List<Path> paths = new ArrayList<>();
+                for (java.io.File file : files) {
+                    if (file.isDirectory()) {
+                        try (var stream = Files.list(file.toPath())) {
+                            stream.filter(Files::isRegularFile)
+                                    .filter(path -> Mode.SCORE.supports(MediaEngine.extension(path)))
+                                    .forEach(paths::add);
+                        }
+                    } else {
+                        paths.add(file.toPath());
+                    }
+                }
+                ScoreView.this.addPaths(paths);
+                return true;
+            } catch (Exception exception) {
+                return false;
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 主区
 
     private JComponent buildMain() {
@@ -170,6 +207,7 @@ final class ScoreView extends JPanel implements BoardView {
         drop.add(hint);
         drop.add(Box.createVerticalStrut(14));
         drop.add(buttons);
+        drop.setTransferHandler(new DropHandler());
         column.add(drop, BorderLayout.NORTH);
 
         JPanel listCard = new UiKit.RoundedPanel(java.awt.Color.WHITE, 22);

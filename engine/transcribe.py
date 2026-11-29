@@ -29,8 +29,14 @@ ENGINE_ROOT = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("MT3_CHECKPOINT_DIR", os.path.join(ENGINE_ROOT, "models", "mt3"))
 os.environ.setdefault("TORCH_HOME", os.path.join(ENGINE_ROOT, "models", "torch"))
 os.environ.setdefault("HF_HOME", os.path.join(ENGINE_ROOT, "models", "hf"))
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+# 彻底离线：这个引擎的权重全部随包分发，任何库想联网下东西都应该直接失败而不是卡住
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+os.environ.setdefault("NO_PROXY", "*")
 
 # 各声部默认的 GM 音色（1 起，和 MIDI 的 program 差 1）
 STEM_PROGRAM = {
@@ -79,10 +85,26 @@ def load_demucs(device):
     return Separator(model="htdemucs_6s", device=device, progress=False)
 
 
+DEMUCS_CHECKPOINTS = ("5c90dfd2-34c22ccb.th", "955717e8-8726e21a.th")
+
+
+def ensure_demucs_weights():
+    """确认 Demucs 权重在包里；不在就直接报错，绝不去网上拉。"""
+    torch_home = os.environ.get("TORCH_HOME", "")
+    for folder in (os.path.join(torch_home, "hub", "checkpoints"), torch_home):
+        if folder and os.path.isdir(folder):
+            for name in DEMUCS_CHECKPOINTS:
+                if os.path.isfile(os.path.join(folder, name)):
+                    return os.path.join(folder, name)
+    raise RuntimeError("找不到 Demucs 权重（应为 models/torch/hub/checkpoints/5c90dfd2-34c22ccb.th），"
+                       "完整安装包自带该文件")
+
+
 def separate(separator, wav, stem_dir, wanted):
     """分离并写出需要的声部，返回 {stem: path}。"""
     import soundfile as sf
 
+    ensure_demucs_weights()
     progress(12, "分离声部（Demucs htdemucs_6s）…")
     origin, stems = separator.separate_audio_file(wav)
     os.makedirs(stem_dir, exist_ok=True)
