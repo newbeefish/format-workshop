@@ -119,14 +119,26 @@ final class ScoreView extends JPanel implements BoardView {
         }
     }
 
+    /** 支持的扩展名，用于提示。 */
+    private String supportedList() {
+        return Mode.SCORE.extensions.stream().sorted()
+                .collect(java.util.stream.Collectors.joining(" / "));
+    }
+
     @Override
     public void addPaths(List<Path> paths) {
         if (this.running) {
             return;
         }
         int added = 0;
+        int skipped = 0;
         for (Path path : paths) {
             if (!Files.isRegularFile(path)) {
+                continue;
+            }
+            // 不是音频就别排队了（拖个 exe 进来以前会一路跑到 ffmpeg 才报错）
+            if (!Mode.SCORE.supports(MediaEngine.extension(path))) {
+                skipped++;
                 continue;
             }
             if (this.queue.contains(path)) {
@@ -145,6 +157,12 @@ final class ScoreView extends JPanel implements BoardView {
         }
         if (added > 0) {
             this.statusLabel.setText("已加入 " + this.queue.size() + " 个文件");
+        }
+        if (skipped > 0) {
+            String supported = this.supportedList();
+            this.statusLabel.setText((added > 0 ? "已加入 " + this.queue.size() + " 个；" : "")
+                    + "跳过 " + skipped + " 个不是音频的文件（支持 " + supported + "）");
+            this.appendLog("跳过 " + skipped + " 个不是音频的文件，支持的格式：" + supported);
         }
     }
 

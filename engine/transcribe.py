@@ -729,7 +729,12 @@ def main():
     except subprocess.CalledProcessError as error:
         message = (error.stderr or b"").decode("utf-8", "replace")[-500:]
         log("FFmpeg 解码失败：" + message)
-        print("##ERROR 解码失败，无法扒谱", flush=True)
+        hint = "解码失败，无法扒谱"
+        if "Invalid data" in message or "does not contain any stream" in message:
+            hint = "这不是音频文件（或编码不认识），换一个音频再试"
+        elif "No such file" in message:
+            hint = "找不到这个文件，可能被移动或删除了"
+        print("##ERROR " + hint, flush=True)
         return 2
 
     import torch
