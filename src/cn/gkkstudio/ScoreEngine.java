@@ -58,6 +58,8 @@ final class ScoreEngine {
     private final Path engineDirectory;
     private final Path ffmpeg;
     private final List<String> log = new ArrayList<>();
+    /** 当前正在跑的引擎进程，取消时要连着子进程一起杀。 */
+    private volatile Process currentProcess;
 
     ScoreEngine(Path engineDirectory, Path ffmpeg) {
         this.engineDirectory = engineDirectory;
@@ -137,6 +139,7 @@ final class ScoreEngine {
         builder.environment().put("PYTHONWARNINGS", "ignore");
         builder.environment().put("HF_ENDPOINT", "https://hf-mirror.com");
         Process process = builder.start();
+        this.currentProcess = process;
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
@@ -156,7 +159,9 @@ final class ScoreEngine {
                 }
             }
         }
-        if (!process.waitFor(24, TimeUnit.HOURS)) {
+        boolean exited = process.waitFor(24, TimeUnit.HOURS);
+        this.currentProcess = null;
+        if (!exited) {
             process.destroyForcibly();
             throw new IllegalStateException("扒谱超时");
         }
@@ -167,6 +172,22 @@ final class ScoreEngine {
             throw new IllegalStateException("引擎没写出清单：" + manifest);
         }
         return read(manifest, workDir);
+    }
+
+    /** 取消：杀整个进程树（python 会再拉起 ffmpeg 之类）。 */
+    void cancel() {
+        Process process = this.currentProcess;
+        if (process == null) {
+            return;
+        }
+        try {
+            new ProcessBuilder("taskkill", "/f", "/t", "/pid", String.valueOf(process.pid()))
+                    .redirectErrorStream(true).start().waitFor();
+        } catch (Exception exception) {
+            this.log.add("结束引擎进程失败：" + exception.getMessage());
+        }
+        process.destroyForcibly();
+        this.currentProcess = null;
     }
 
     private String lastLines(int count) {

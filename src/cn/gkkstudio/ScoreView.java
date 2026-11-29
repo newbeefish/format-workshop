@@ -70,7 +70,8 @@ final class ScoreView extends JPanel implements BoardView {
     private final JLabel statusLabel = new JLabel("把音频拖进来，或点“添加文件”");
     private final JTextArea logArea = new JTextArea(5, 30);
     private final AtomicBoolean cancelled = new AtomicBoolean();
-    private volatile Process process;
+    /** 当前这轮的引擎；取消要打到它头上，光改标志位杀不掉 python。 */
+    private volatile ScoreEngine engine;
     private volatile boolean running;
 
     ScoreView(Path rootDirectory, SystemCapabilities.Toolchain tools) {
@@ -105,9 +106,9 @@ final class ScoreView extends JPanel implements BoardView {
     @Override
     public void close() {
         this.cancelled.set(true);
-        Process current = this.process;
+        ScoreEngine current = this.engine;
         if (current != null) {
-            current.destroyForcibly();
+            current.cancel();
         }
     }
 
@@ -370,11 +371,13 @@ final class ScoreView extends JPanel implements BoardView {
         this.cancelButton.setVisible(false);
         this.cancelButton.addActionListener(event -> {
             this.cancelled.set(true);
-            Process current = this.process;
+            this.cancelButton.setEnabled(false);
+            this.statusLabel.setText("正在取消…");
+            this.appendLog("已请求取消，正在结束引擎进程…");
+            ScoreEngine current = this.engine;
             if (current != null) {
-                current.destroyForcibly();
+                current.cancel();
             }
-            this.appendLog("已请求取消…");
         });
         bottom.add(this.progress);
         bottom.add(Box.createVerticalStrut(8));
@@ -645,6 +648,7 @@ final class ScoreView extends JPanel implements BoardView {
             long started = System.currentTimeMillis();
             try {
                 ScoreEngine engine = new ScoreEngine(engineDirectory(), this.tools.ffmpeg());
+                this.engine = engine;
                 ScoreEngine.Result result = engine.run(source, workDir, quality, stems, threads, vocal,
                         (percent, message) -> {
                             SwingUtilities.invokeLater(() -> {
@@ -696,16 +700,23 @@ final class ScoreView extends JPanel implements BoardView {
         }
         int finished = done;
         int broken = failed;
+        this.engine = null;
         SwingUtilities.invokeLater(() -> {
             this.running = false;
             this.startButton.setVisible(true);
             this.cancelButton.setVisible(false);
+            this.cancelButton.setEnabled(true);
             this.progress.setValue(this.cancelled.get() ? 0 : 100);
-            this.statusLabel.setText(this.cancelled.get() ? "已取消"
-                    : "完成 " + finished + " 个" + (broken > 0 ? "，失败 " + broken + " 个" : ""));
+            if (this.cancelled.get()) {
+                this.statusLabel.setText("已取消");
+                this.progress.setValue(0);
+                this.appendLog("已取消，引擎进程已结束");
+                return;
+            }
+            this.statusLabel.setText("完成 " + finished + " 个" + (broken > 0 ? "，失败 " + broken + " 个" : ""));
             JOptionPane.showMessageDialog(this,
-                    this.cancelled.get() ? "已取消。" : "完成 " + finished + " 个"
-                            + (broken > 0 ? "，失败 " + broken + " 个，看右侧日志" : "") + "。\n\n输出目录：\n" + output,
+                    "完成 " + finished + " 个" + (broken > 0 ? "，失败 " + broken + " 个，看右侧日志" : "")
+                            + "。\n\n输出目录：\n" + output,
                     "扒谱结束", broken > 0 ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE);
         });
     }

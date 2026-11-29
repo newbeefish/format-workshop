@@ -15,10 +15,12 @@
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -64,6 +66,36 @@ def progress(percent, message):
 
 def log(message):
     print(f"##LOG {message}", flush=True)
+
+
+def human_duration(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds} 秒"
+    if seconds < 3600:
+        return f"{seconds // 60} 分 {seconds % 60} 秒"
+    return f"{seconds // 3600} 小时 {(seconds % 3600) // 60} 分"
+
+
+def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started):
+    """扒一个声部可能要几十分钟，期间每 5 秒报一次进度和已用时间，免得看起来像卡死。"""
+    finished = threading.Event()
+
+    def beat():
+        tick = 0
+        while not finished.wait(5.0):
+            tick += 1
+            # 渐近曲线：前几分钟涨得快，后面慢慢挪，最多到本段的 95%
+            ratio = 1.0 - math.exp(-tick / 30.0)
+            percent = min(base + int(span * 0.95 * ratio), base + span - 1)
+            progress(percent, f"{label} 扒谱中… 已用 {human_duration(time.time() - started)}")
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        return transcribe_midi(path, model, threads, device)
+    finally:
+        finished.set()
 
 
 def run_ffmpeg(ffmpeg, source, target, sample_rate=44100):
@@ -281,6 +313,9 @@ def main():
         except Exception:
             device = "cpu"
     log(f"设备 {device}，线程 {threads}，模型 {args.model}，模式 {args.mode}")
+    if args.stems in ("2", "4", "6"):
+        hints = {"2": "十几分钟到半小时", "4": "40 分钟到 1 小时", "6": "1.5 到 2 小时"}
+        log(f"提示：{args.stems} 声部在 CPU 上大约要 {hints[args.stems]}，期间进度条会慢慢走，可以随时取消")
 
     manifest = {
         "input": os.path.abspath(args.input),
@@ -339,9 +374,11 @@ def main():
     total = max(1, len(sources))
     for index, (name, path) in enumerate(sources):
         base = 35 + int(55 * index / total)
-        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}…")
+        progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）…")
         try:
-            midi = transcribe_midi(path, args.model, threads, device)
+            midi = transcribe_with_heartbeat(path, args.model, threads, device,
+                                             base, int(55 * 1.0 / total) + 8,
+                                             STEM_LABEL.get(name, name), started)
         except Exception as error:
             log(f"{name} 扒谱失败：{repr(error)}")
             traceback.print_exc()
