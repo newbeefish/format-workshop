@@ -214,6 +214,120 @@ def get_model(model, device):
     return _MODEL
 
 
+CHUNK_SECONDS = 30.0
+OVERLAP_SECONDS = 2.0
+
+
+def duration_of(path):
+    try:
+        import soundfile as sf
+        return float(sf.info(path).duration)
+    except Exception:
+        return 240.0
+
+
+def load_audio_16k(path):
+    import librosa
+    import numpy as np
+    audio, _ = librosa.load(path, sr=16000, mono=True)
+    return np.ascontiguousarray(audio, dtype=np.float32), 16000
+
+
+def write_notes_midi(notes, path, program=0, is_drum=False):
+    """把 (pitch, start, end, velocity) 列表写成 120BPM/480PPQ 的 MIDI。"""
+    import mido
+
+    ticks_per_beat = 480
+    seconds_per_tick = 60.0 / 120.0 / ticks_per_beat
+    midi = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
+    track = mido.MidiTrack()
+    track.append(mido.MetaMessage("track_name", name="track", time=0))
+    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+    channel = 9 if is_drum else 0
+    track.append(mido.Message("program_change", channel=channel,
+                              program=max(0, min(127, int(program))), time=0))
+    events = []
+    for pitch, start, end, velocity in notes:
+        start_tick = max(0, int(round(start / seconds_per_tick)))
+        end_tick = max(start_tick + 1, int(round(max(end, start + 0.05) / seconds_per_tick)))
+        events.append((start_tick, 1, int(pitch), int(max(1, min(127, velocity)))))
+        events.append((end_tick, 0, int(pitch), 0))
+    events.sort(key=lambda item: (item[0], item[1]))
+    now = 0
+    for tick, kind, pitch, velocity in events:
+        track.append(mido.Message("note_on" if kind else "note_off", channel=channel,
+                                  note=pitch, velocity=velocity, time=max(0, tick - now)))
+        now = max(now, tick)
+    midi.tracks.append(track)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    midi.save(path)
+    return path
+
+
+def transcribe_chunked(audio, sample_rate, model, threads, device, label, base, span, started):
+    """按 30 秒窗口转写（MT3 就是按这种窗口训练的）。
+
+    一次性喂整首歌会让 attention 变成平方复杂度，几分钟的歌要十几分钟；
+    切窗之后耗时近似线性，而且每片都能报进度。
+    """
+    import pretty_midi
+    import tempfile
+
+    total_seconds = len(audio) / float(sample_rate)
+    step = max(5.0, CHUNK_SECONDS - OVERLAP_SECONDS)
+    starts = []
+    position = 0.0
+    while position < total_seconds:
+        starts.append(position)
+        position += step
+    if not starts:
+        starts = [0.0]
+
+    collected = []
+    for index, chunk_start in enumerate(starts):
+        if index == len(starts) - 1:
+            chunk_end = total_seconds
+        else:
+            chunk_end = min(total_seconds, chunk_start + CHUNK_SECONDS)
+        begin = int(chunk_start * sample_rate)
+        finish = int(chunk_end * sample_rate)
+        piece = audio[begin:finish]
+        if len(piece) < sample_rate * 0.5:
+            continue
+        midi = transcribe_midi_array(piece, sample_rate, model, threads, device)
+        handle, temp_path = tempfile.mkstemp(suffix=".mid")
+        os.close(handle)
+        try:
+            midi.save(temp_path)
+            parsed = pretty_midi.PrettyMIDI(temp_path)
+        finally:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        keep_from = 0.0 if index == 0 else OVERLAP_SECONDS / 2.0
+        keep_to = (chunk_end - chunk_start) if index == len(starts) - 1 else CHUNK_SECONDS - OVERLAP_SECONDS / 2.0
+        for instrument in parsed.instruments:
+            for note in instrument.notes:
+                if note.start < keep_from or note.start >= keep_to:
+                    continue
+                collected.append((int(note.pitch), chunk_start + float(note.start),
+                                  chunk_start + float(note.end), int(note.velocity)))
+        progress(base + int(span * (index + 1) / len(starts)),
+                 f"{label} 第 {index + 1}/{len(starts)} 段（已用 {human_duration(time.time() - started)}）")
+    collected.sort(key=lambda item: item[1])
+    return collected
+
+
+def transcribe_midi_array(audio, sample_rate, model, threads, device):
+    """一段 numpy 音频 → MIDI（复用模型，不重复加载）。"""
+    import torch
+
+    torch.set_num_threads(max(1, int(threads)))
+    install_t5_compat()
+    return get_model(model, device).transcribe(audio, sr=sample_rate)
+
+
 def transcribe_midi(midi_wav, model, threads, device):
     """调 mt3-infer 把一段音频转成 MIDI（它要的是 numpy 数组，不是路径）。"""
     import librosa
@@ -355,11 +469,11 @@ def main():
     except Exception as error:
         log(f"读时长失败（不影响扒谱）：{error!r}")
     # 实测（Ryzen 9600X / 12 线程 / MR-MT3）：60 秒音频约 137 秒，其中约 45 秒是加载权重，其余约 1.2 倍时长
-    factor = 2.2
+    factor = 1.2
     measured = None
     if audio_seconds > 0:
         log(f"音频时长 {human_duration(audio_seconds)}，"
-            f"单声部预计约 {human_duration(60 + audio_seconds * factor)}（偏保守）")
+            f"单声部预计约 {human_duration(45 + audio_seconds * factor)}")
 
     # 1) 分离声部（可选）
     wanted = []
@@ -397,13 +511,15 @@ def main():
         if measured is not None:
             per_stem = measured
         elif audio_seconds > 0:
-            per_stem = 60.0 + audio_seconds * factor
+            per_stem = 45.0 + audio_seconds * factor
         else:
             per_stem = 600.0
         progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）"
                        f" 预计 {human_duration(per_stem)}…")
         stem_started = time.time()
         try:
+            # 注意：不要切成 30 秒窗口分次调用 —— 这个模型每次调用都有固定的自回归解码开销，
+            # 切三段实测要 10 分钟，整段反而只要 1~2 分钟。整段是最快的用法。
             midi = transcribe_with_heartbeat(path, args.model, threads, device,
                                              base, int(55 * 1.0 / total) + 8,
                                              STEM_LABEL.get(name, name), started, per_stem)
