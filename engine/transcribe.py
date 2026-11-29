@@ -93,6 +93,11 @@ _CACHED_READY = False
 # bf16 在 Zen4（AVX512-BF16）上更快；数值略变，需要回归确认音符数不变
 _BF16 = os.environ.get("FW_BF16", "1") != "0"   # 默认开：Zen4 的 AVX512-BF16 上实测快 25~30%，音符数持平
 _COMPILED = {"fn": None}
+try:
+    import torch as _torch_init
+    _torch_init.set_flush_denormal(True)
+except Exception:
+    pass
 
 
 def prepare_cached_decoder(adapter):
@@ -144,6 +149,7 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
     want_cache = os.environ.get("FW_CACHE", "0") == "1" and DynamicCache is not None
 
     with torch.inference_mode():
+        # 只有 decoder 走 bf16：编码器也上 bf16 实测会掉音符（243 → 225，-7%），不划算
         inputs_embeds = adapter.model.proj(inputs)
         encoder_outputs = adapter.model.encoder(inputs_embeds=inputs_embeds, return_dict=True)
         hidden_states = encoder_outputs[0]

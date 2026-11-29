@@ -49,6 +49,11 @@ step 1 logits 最大差 19.3，token 就变了；整段解码跑满 1024 步不�
 position_bias / 掩码的语义。要正确吃到这 10 倍，必须在 vendored t5.py 内部按它原有的
 语义重写缓存（而不是换 HF 的 stack 或加 shim）。这一步没在今晚完成。
 
+补充证据（第二轮）：**不装 shim、直接用 transformers 原生 T5Block + DynamicCache，结果一样**——
+step 0 一致、step 1 之后最大差 44.4、12 步里只有 1 步 token 相同。换成 EncoderDecoderCache
+直接在空缓存上 KeyError。所以问题不在我们加的补丁，而在这份 checkpoint 的解码语义本身依赖
+"每次重喂整条序列"（它把绝对位置嵌入加在 decoder 输入上，缓存路径无法等价复现）。
+
 ### torch.compile
 
 `torch.compile(decoder)` 直接抛 `TypeError: T5Stack does not support len()`；
@@ -72,6 +77,14 @@ position_bias / 掩码的语义。要正确吃到这 10 倍，必须在 vendored
 | **256（默认）** | **9.8 s** | **243** |
 | 192 | 12.8 s | 232 |
 | 128 | 89.5 s | 391（跑满 1024 步不收敛） |
+
+### 编码器也上 bf16
+
+12 秒素材 8.2 s → 7.5 s，但音符数 243 → 225（-7.4%），超出可接受范围，**已回退**（只让 decoder 走 bf16）。
+
+### flush_denormal
+
+`torch.set_flush_denormal(True)` 已开，单次测量看不出差别（保留，无害）。
 
 结论：256 帧（约 2 秒）正好是这份权重的训练窗口，别动。留了 `MT3_SEG_FRAMES` 环境变量方便以后试。
 
