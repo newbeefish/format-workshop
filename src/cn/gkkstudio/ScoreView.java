@@ -653,8 +653,20 @@ final class ScoreView extends JPanel implements BoardView {
                         (percent, message) -> {
                             SwingUtilities.invokeLater(() -> {
                                 this.model.setValueAt(message, row, 2);
-                                this.model.setValueAt(percent + "%", row, 3);
-                                this.progress.setValue(percent);
+                                if (percent < 0) {
+                                    // 引擎说“超出预估了”：进度条切成不确定模式，光走动 + 报已用时间
+                                    this.model.setValueAt("进行中", row, 3);
+                                    if (!this.progress.isIndeterminate()) {
+                                        this.progress.setIndeterminate(true);
+                                    }
+                                    this.progress.setString("扒谱中…");
+                                } else {
+                                    if (this.progress.isIndeterminate()) {
+                                        this.progress.setIndeterminate(false);
+                                    }
+                                    this.progress.setValue(Math.min(100, percent));
+                                    this.model.setValueAt(percent + "%", row, 3);
+                                }
                                 this.statusLabel.setText(message);
                             });
                         });
@@ -703,6 +715,7 @@ final class ScoreView extends JPanel implements BoardView {
         this.engine = null;
         SwingUtilities.invokeLater(() -> {
             this.running = false;
+            this.progress.setIndeterminate(false);
             this.startButton.setVisible(true);
             this.cancelButton.setVisible(false);
             this.cancelButton.setEnabled(true);
