@@ -269,6 +269,8 @@ def get_model(model, device):
     global _MODEL, _MODEL_NAME
     if _MODEL is not None and _MODEL_NAME == model:
         return _MODEL
+    if _MODEL is not None and _MODEL_NAME == model + "@quant":
+        return _MODEL
     from mt3_infer import load_model
 
     checkpoint_dir = os.environ.get("MT3_CHECKPOINT_DIR", "")
@@ -279,7 +281,20 @@ def get_model(model, device):
         raise RuntimeError(
             f"加载 {model} 权重失败：{error}。引擎应自带 models/mt3/{model}/ 下的权重，"
             "如果缺失请重装引擎文件（完整安装包已包含）") from error
-    _MODEL_NAME = model
+    # 可选：动态 int8 量化（只压 Linear，精度损失很小，CPU 上常见 2~4 倍）
+    mode = os.environ.get("FW_QUANT", "").lower()
+    if mode in ("int8", "dynamic"):
+        try:
+            started_quant = time.time()
+            _MODEL.model = torch.quantization.quantize_dynamic(
+                _MODEL.model, {torch.nn.Linear}, dtype=torch.qint8)
+            log(f"已启用 int8 动态量化（{human_duration(time.time() - started_quant)}）")
+            _MODEL_NAME = model + "@quant"
+        except Exception as error:
+            log(f"量化失败，用原始权重：{error!r}")
+            _MODEL_NAME = model
+    else:
+        _MODEL_NAME = model
     return _MODEL
 
 
