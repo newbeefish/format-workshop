@@ -78,6 +78,8 @@ final class ScoreView extends JPanel implements BoardView {
     /** 界面上自己跑的秒表：跟引擎心跳无关，每秒刷新一次"已用时间"。 */
     private final javax.swing.Timer clock = new javax.swing.Timer(1000, event -> refreshClock());
     private long runStarted;
+    /** 最近一次收到进度的时间；超过 10 分钟没动静就认为引擎卡死。 */
+    private volatile long lastProgressAt;
     private String stageText = "";
     private int lastPercent = -1;
     private long percentStamp;
@@ -727,6 +729,7 @@ final class ScoreView extends JPanel implements BoardView {
         this.running = true;
         this.cancelled.set(false);
         this.runStarted = System.currentTimeMillis();
+        this.lastProgressAt = System.currentTimeMillis();
         this.stageText = "准备中…";
         this.lastPercent = -1;
         this.percentPerSecond = 0;
@@ -754,6 +757,22 @@ final class ScoreView extends JPanel implements BoardView {
             if (remainSeconds > 0 && remainSeconds < 6 * 3600) {
                 rest = " · 预计还要 " + humanDuration(remainSeconds * 1000L);
             }
+        }
+        long quiet = System.currentTimeMillis() - this.lastProgressAt;
+        if (quiet > 10 * 60 * 1000L) {
+            this.cancelled.set(true);
+            ScoreEngine current = this.engine;
+            if (current != null) {
+                current.cancel();
+            }
+            this.appendLog("引擎已经 " + humanDuration(quiet) + " 没有任何进度，判定卡死，已强制结束");
+            this.statusLabel.setText("引擎卡死，已结束（看日志）");
+            this.clock.stop();
+            this.running = false;
+            this.startButton.setVisible(true);
+            this.cancelButton.setVisible(false);
+            this.progress.setIndeterminate(false);
+            return;
         }
         String text = (this.stageText.isBlank() ? "扒谱中…" : this.stageText) + " · " + used + rest;
         this.statusLabel.setText(text);
@@ -836,6 +855,7 @@ final class ScoreView extends JPanel implements BoardView {
                             SwingUtilities.invokeLater(() -> {
                                 this.model.setValueAt(message, row, 2);
                                 this.stageText = message;
+                                this.lastProgressAt = System.currentTimeMillis();
                                 if (percent < 0) {
                                     this.model.setValueAt("进行中", row, 3);
                                     if (!this.progress.isIndeterminate()) {

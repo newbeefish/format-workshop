@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -325,7 +326,68 @@ def generate_with_progress(adapter, inputs, max_length, base, span, label, start
         log(f"{label} 解码 {steps} 步（完成的行提前退出批）")
         return result
 
-def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected):
+# ---------------------------------------------------------------- 长音频分批
+# KV 缓存的大小 ∝ 段数 × 序列长度：一首 5 分钟的歌有 140 多段，缓存能吃掉 2~3 GB，
+# 机器开始换页之后就会"看着像卡死"。这里按固定段数切块，逐块解码再把音符按时间拼起来。
+_SEG_SAMPLES = 128 * 256
+_MAX_ROWS_PER_DECODE = int(os.environ.get("FW_MAX_ROWS", "48"))
+
+
+def transcribe_batched(path, model, threads, device, base, span, label, started):
+    """把音频按"最多 N 段"切片，逐片转写后合并成一条 MIDI。"""
+    import librosa
+    import mido
+    import numpy as np
+    import pretty_midi
+
+    audio, _ = librosa.load(path, sr=16000, mono=True)
+    audio = np.ascontiguousarray(audio, dtype=np.float32)
+    total_segments = max(1, int(math.ceil(len(audio) / float(_SEG_SAMPLES))))
+    if total_segments <= _MAX_ROWS_PER_DECODE:
+        return transcribe_with_heartbeat_single(path, model, threads, device,
+                                                base, span, label, started)
+
+    per_chunk = _MAX_ROWS_PER_DECODE * _SEG_SAMPLES
+    chunks = []
+    position = 0
+    while position < len(audio):
+        chunks.append((position, min(len(audio), position + per_chunk)))
+        position += per_chunk
+    log(f"{label} 音频较长（{total_segments} 段），分 {len(chunks)} 块解码，控制内存")
+
+    collected = []
+    workdir = tempfile.mkdtemp(prefix="fw-batched-")
+    try:
+        for index, (begin, end) in enumerate(chunks):
+            piece = audio[begin:end]
+            part_base = base + int(span * index / float(len(chunks)))
+            part_span = max(1, int(span / float(len(chunks))))
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=workdir) as handle:
+                piece_path = handle.name
+            import soundfile as sf
+            sf.write(piece_path, piece, 16000, subtype="PCM_16")
+            midi = transcribe_with_heartbeat_single(piece_path, model, threads, device,
+                                                    part_base, part_span,
+                                                    f"{label}·{index + 1}/{len(chunks)}", started)
+            midi_path = os.path.join(workdir, f"part{index}.mid")
+            midi.save(midi_path)
+            parsed = pretty_midi.PrettyMIDI(midi_path)
+            offset = begin / 16000.0
+            for instrument in parsed.instruments:
+                for note in instrument.notes:
+                    collected.append((int(note.pitch), offset + float(note.start),
+                                      offset + float(note.end), int(note.velocity)))
+            os.remove(piece_path)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    collected.sort(key=lambda item: item[1])
+    merged = os.path.join(tempfile.mkdtemp(prefix="fw-merged-"), "merged.mid")
+    write_notes_midi(collected, merged)
+    return mido.MidiFile(merged)
+
+
+def transcribe_with_heartbeat_single(path, model, threads, device, base, span, label, started, expected=None):
     """给 adapter 装一个分批 generate 的 forward，每批之间报真实进度。"""
     import types
     import librosa
@@ -613,6 +675,11 @@ def transcribe_midi_array(audio, sample_rate, model, threads, device):
     return get_model(model, device).transcribe(audio, sr=sample_rate)
 
 
+def transcribe_with_heartbeat(path, model, threads, device, base, span, label, started, expected=None):
+    """对外入口：段数少直接解码，段数多就分批（避免 KV 缓存把内存吃光）。"""
+    return transcribe_batched(path, model, threads, device, base, span, label, started)
+
+
 def transcribe_midi(midi_wav, model, threads, device):
     """调 mt3-infer 把一段音频转成 MIDI（它要的是 numpy 数组，不是路径）。"""
     import librosa
@@ -720,7 +787,7 @@ def main():
             device = "cpu"
     log(f"设备 {device}，线程 {threads}，模型 {args.model}，模式 {args.mode}")
     if args.stems in ("2", "4", "6"):
-        hints = {"2": "十几分钟到半小时", "4": "40 分钟到 1 小时", "6": "1.5 到 2 小时"}
+        hints = {"2": "几分钟", "4": "十分钟上下", "6": "十五分钟上下"}
         log(f"提示：{args.stems} 声部在 CPU 上大约要 {hints[args.stems]}，期间进度条会慢慢走，可以随时取消")
 
     manifest = {
