@@ -758,22 +758,6 @@ final class ScoreView extends JPanel implements BoardView {
                 rest = " · 预计还要 " + humanDuration(remainSeconds * 1000L);
             }
         }
-        long quiet = System.currentTimeMillis() - this.lastProgressAt;
-        if (quiet > 10 * 60 * 1000L) {
-            this.cancelled.set(true);
-            ScoreEngine current = this.engine;
-            if (current != null) {
-                current.cancel();
-            }
-            this.appendLog("引擎已经 " + humanDuration(quiet) + " 没有任何进度，判定卡死，已强制结束");
-            this.statusLabel.setText("引擎卡死，已结束（看日志）");
-            this.clock.stop();
-            this.running = false;
-            this.startButton.setVisible(true);
-            this.cancelButton.setVisible(false);
-            this.progress.setIndeterminate(false);
-            return;
-        }
         String text = (this.stageText.isBlank() ? "扒谱中…" : this.stageText) + " · " + used + rest;
         this.statusLabel.setText(text);
         this.progress.setString(text);

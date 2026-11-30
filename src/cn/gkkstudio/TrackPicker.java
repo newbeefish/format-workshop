@@ -31,16 +31,18 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 高级模式：DAW 风格的轨道选择器。
+ * 高级模式：FL Studio 那种"钢琴卷帘 + 频谱"的选轨窗口。
  *
- * 左边是轨道名和勾选框，右边是一条时间轴：每轨的音符按时间画成彩色竖线，
- * 背景铺一层整首歌的频谱，播放时有一条竖线跟着走。
+ * 左边是轨道列表（勾选框 + 音色 + 音符数），右边是所选轨道的钢琴卷帘：
+ * 纵向是音高（左侧画琴键刻度），横向是时间，音符画成小块；
+ * 背景铺一层整首歌的频谱，播放时有黄色光标跟着走。
  */
 final class TrackPicker {
 
-    private static final Color BACKGROUND = new Color(0x14141C);
-    private static final Color PANEL = new Color(0x1E1E28);
-    private static final Color ROW_ALT = new Color(0x232330);
+    private static final Color BACKGROUND = new Color(0x12121A);
+    private static final Color PANEL = new Color(0x1C1C26);
+    private static final Color GRID = new Color(0x2A2A38);
+    private static final Color GRID_STRONG = new Color(0x3A3A4C);
     private static final Color TEXT = new Color(0xE8E8F2);
     private static final Color MUTED = new Color(0x8A8AA0);
     private static final Color ACCENT = new Color(0x9B6BFF);
@@ -57,7 +59,7 @@ final class TrackPicker {
     static List<Score.Part> pick(Component parent, Score score, Path audio, Path ffmpeg) {
         java.awt.Window owner = parent == null ? null : SwingUtilities.getWindowAncestor(parent);
         JDialog dialog = new JDialog(owner, "选择要保留的轨道", JDialog.ModalityType.APPLICATION_MODAL);
-        dialog.setSize(1080, 620);
+        dialog.setSize(1120, 680);
         dialog.setLocationRelativeTo(parent);
 
         List<TrackRow> rows = new ArrayList<>();
@@ -66,13 +68,16 @@ final class TrackPicker {
             rows.add(new TrackRow(parts.get(index), TRACK_COLORS[index % TRACK_COLORS.length]));
         }
         double totalSeconds = Math.max(1, score.seconds());
-        Timeline timeline = new Timeline(rows, totalSeconds, audio, ffmpeg);
 
-        JPanel root = new JPanel(new BorderLayout(0, 8));
+        TrackList trackList = new TrackList(rows);
+        PianoRoll roll = new PianoRoll(rows, totalSeconds, audio, ffmpeg);
+        trackList.setRoll(roll);
+
+        JPanel root = new JPanel(new BorderLayout(8, 8));
         root.setBackground(BACKGROUND);
         root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        JLabel title = new JLabel("轨道 · 点左边勾选，双击右侧只试听这一轨");
+        JLabel title = new JLabel("左：轨道（勾选要保留的）· 右：钢琴卷帘 + 频谱 · 双击轨道试听单轨");
         title.setForeground(MUTED);
 
         JButton play = button("▶ 试听所选", true);
@@ -97,9 +102,14 @@ final class TrackPicker {
         top.add(title, BorderLayout.WEST);
         top.add(transport, BorderLayout.EAST);
 
-        JScrollPane scroll = new JScrollPane(timeline);
-        scroll.setBorder(BorderFactory.createLineBorder(new Color(0x2C2C3C)));
-        scroll.getViewport().setBackground(PANEL);
+        JScrollPane listScroll = new JScrollPane(trackList);
+        listScroll.setBorder(BorderFactory.createLineBorder(GRID));
+        listScroll.getViewport().setBackground(PANEL);
+        listScroll.setPreferredSize(new Dimension(300, 0));
+
+        JScrollPane rollScroll = new JScrollPane(roll);
+        rollScroll.setBorder(BorderFactory.createLineBorder(GRID));
+        rollScroll.getViewport().setBackground(PANEL);
 
         JButton ok = button("就用这些轨道", true);
         JButton cancel = button("取消", false);
@@ -109,7 +119,8 @@ final class TrackPicker {
         bottom.add(ok);
 
         root.add(top, BorderLayout.NORTH);
-        root.add(scroll, BorderLayout.CENTER);
+        root.add(listScroll, BorderLayout.WEST);
+        root.add(rollScroll, BorderLayout.CENTER);
         root.add(bottom, BorderLayout.SOUTH);
         dialog.setContentPane(root);
 
@@ -139,7 +150,7 @@ final class TrackPicker {
                 }
                 synth[0] = null;
             }
-            timeline.setProgress(0);
+            roll.setProgress(0);
             clock.setText("0:00 / " + clock(totalSeconds));
         };
 
@@ -157,7 +168,7 @@ final class TrackPicker {
                 Path temp = Files.createTempFile("format-workshop-preview-", ".mid");
                 preview.save(temp);
 
-                // 关键： Sequencer 默认只是"空转"，必须接上合成器才会出声
+                // Sequencer 默认不接设备，必须显式接上合成器才会出声
                 Sequencer player = MidiSystem.getSequencer(false);
                 player.open();
                 player.setSequence(MidiSystem.getSequence(temp.toFile()));
@@ -174,7 +185,7 @@ final class TrackPicker {
 
                 Timer ticker = new Timer(40, tick -> {
                     double seconds = player.getMicrosecondPosition() / 1_000_000.0;
-                    timeline.setProgress(seconds);
+                    roll.setProgress(seconds);
                     clock.setText(clock(seconds) + " / " + clock(totalSeconds));
                 });
                 ticker.start();
@@ -185,20 +196,24 @@ final class TrackPicker {
         };
 
         play.addActionListener(event -> startPlayback.accept(selected(rows)));
-        timeline.setSoloAction(row -> {
-            rows.forEach(other -> other.checked = other == row);
-            timeline.repaint();
-            startPlayback.accept(List.of(row.part));
-        });
         stop.addActionListener(event -> stopPlayback.run());
         all.addActionListener(event -> {
             rows.forEach(row -> row.checked = true);
-            timeline.repaint();
+            trackList.repaint();
+            roll.repaint();
         });
         none.addActionListener(event -> {
             rows.forEach(row -> row.checked = false);
-            timeline.repaint();
+            trackList.repaint();
+            roll.repaint();
         });
+        trackList.onSolo = row -> {
+            rows.forEach(other -> other.checked = other == row);
+            trackList.repaint();
+            roll.setFocusRow(row);
+            roll.repaint();
+            startPlayback.accept(List.of(row.part));
+        };
 
         final List<Score.Part>[] result = new List[]{null};
         ok.addActionListener(event -> {
@@ -251,6 +266,11 @@ final class TrackPicker {
         return String.format("%d:%02d", total / 60, total % 60);
     }
 
+    private static String noteName(int pitch) {
+        String[] names = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+        return names[((pitch % 12) + 12) % 12] + (pitch / 12 - 1);
+    }
+
     /** 一条轨道的界面状态。 */
     private static final class TrackRow {
         final Score.Part part;
@@ -271,47 +291,94 @@ final class TrackPicker {
         }
     }
 
-    /** 时间轴：频谱背景 + 每轨音符 + 播放光标。 */
-    private static final class Timeline extends JPanel {
-        private static final int ROW_HEIGHT = 46;
-        private static final int HEADER_WIDTH = 210;
-        private static final int TOP = 24;
-
+    /** 左侧轨道列表：勾选框 + 名字 + 音色/音符数；单击切换勾选，双击试听单轨。 */
+    private static final class TrackList extends JPanel {
+        private static final int ROW_HEIGHT = 52;
         private final List<TrackRow> rows;
-        private final double totalSeconds;
-        private BufferedImage spectrum;
-        private double progressSeconds;
+        private PianoRoll roll;
+        java.util.function.Consumer<TrackRow> onSolo;
 
-        Timeline(List<TrackRow> rows, double totalSeconds, Path audio, Path ffmpeg) {
+        TrackList(List<TrackRow> rows) {
             this.rows = rows;
-            this.totalSeconds = totalSeconds;
             setBackground(PANEL);
-            setPreferredSize(new Dimension(1040, Math.max(220, rows.size() * ROW_HEIGHT + TOP + 10)));
-            if (audio != null && ffmpeg != null && Files.isRegularFile(audio)) {
-                loadSpectrum(audio, ffmpeg);
-            }
+            setPreferredSize(new Dimension(292, Math.max(200, rows.size() * ROW_HEIGHT + 10)));
             addMouseListener(new java.awt.event.MouseAdapter() {
                 @Override
                 public void mouseClicked(java.awt.event.MouseEvent event) {
-                    int index = (event.getY() - TOP) / ROW_HEIGHT;
-                    if (index < 0 || index >= Timeline.this.rows.size()) {
+                    int index = event.getY() / ROW_HEIGHT;
+                    if (index < 0 || index >= TrackList.this.rows.size()) {
                         return;
                     }
-                    TrackRow row = Timeline.this.rows.get(index);
-                    if (event.getX() < HEADER_WIDTH) {
-                        row.checked = !row.checked;
-                        repaint();
-                    } else if (event.getClickCount() == 2 && Timeline.this.soloAction != null) {
-                        Timeline.this.soloAction.accept(row);
+                    TrackRow row = TrackList.this.rows.get(index);
+                    if (event.getClickCount() == 2 && TrackList.this.onSolo != null) {
+                        TrackList.this.onSolo.accept(row);
+                        return;
+                    }
+                    row.checked = !row.checked;
+                    if (TrackList.this.roll != null) {
+                        TrackList.this.roll.setFocusRow(null);
+                    }
+                    repaint();
+                    if (TrackList.this.roll != null) {
+                        TrackList.this.roll.repaint();
                     }
                 }
             });
         }
 
-        private java.util.function.Consumer<TrackRow> soloAction;
+        void setRoll(PianoRoll roll) {
+            this.roll = roll;
+        }
 
-        void setSoloAction(java.util.function.Consumer<TrackRow> action) {
-            this.soloAction = action;
+        @Override
+        protected void paintComponent(Graphics graphics) {
+            super.paintComponent(graphics);
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            for (int index = 0; index < this.rows.size(); index++) {
+                TrackRow row = this.rows.get(index);
+                int y = index * ROW_HEIGHT;
+                g.setColor(new Color(0x232330));
+                g.fillRoundRect(8, y + 8, getWidth() - 16, ROW_HEIGHT - 14, 8, 8);
+                g.setColor(row.checked ? row.color : new Color(0x3A3A4C));
+                g.fillRoundRect(18, y + ROW_HEIGHT / 2 - 7, 14, 14, 4, 4);
+                g.setColor(row.checked ? TEXT : MUTED);
+                g.setFont(g.getFont().deriveFont(Font.PLAIN, 12.5f));
+                g.drawString(trim(row.name(), 16), 42, y + 24);
+                g.setColor(MUTED);
+                g.setFont(g.getFont().deriveFont(Font.PLAIN, 10.5f));
+                g.drawString(row.detail(), 42, y + 38);
+                int barWidth = Math.min(60, 8 + row.part.notes.size() / 40);
+                g.setColor(row.checked ? row.color : new Color(0x40404F));
+                g.fillRoundRect(getWidth() - 78, y + 26, barWidth, 6, 3, 3);
+            }
+            g.dispose();
+        }
+
+        private static String trim(String text, int limit) {
+            return text.length() <= limit ? text : text.substring(0, limit - 1) + "…";
+        }
+    }
+
+    /** 右侧钢琴卷帘：纵向音高、横向时间、背景频谱。 */
+    private static final class PianoRoll extends JPanel {
+        private static final int KEY_WIDTH = 54;
+        private static final int TOP = 22;
+
+        private final List<TrackRow> rows;
+        private final double totalSeconds;
+        private BufferedImage spectrum;
+        private double progressSeconds;
+        private TrackRow focusRow;
+
+        PianoRoll(List<TrackRow> rows, double totalSeconds, Path audio, Path ffmpeg) {
+            this.rows = rows;
+            this.totalSeconds = totalSeconds;
+            setBackground(PANEL);
+            setPreferredSize(new Dimension(760, 560));
+            if (audio != null && ffmpeg != null && Files.isRegularFile(audio)) {
+                loadSpectrum(audio, ffmpeg);
+            }
         }
 
         void setProgress(double seconds) {
@@ -319,12 +386,16 @@ final class TrackPicker {
             repaint();
         }
 
+        void setFocusRow(TrackRow row) {
+            this.focusRow = row;
+        }
+
         private void loadSpectrum(Path audio, Path ffmpeg) {
             try {
                 Path png = Files.createTempFile("format-workshop-spectrum-", ".png");
                 Process process = new ProcessBuilder(ffmpeg.toString(), "-y", "-hide_banner",
                         "-loglevel", "error", "-i", audio.toString(),
-                        "-lavfi", "showspectrumpic=s=900x260:legend=disabled:scale=log",
+                        "-lavfi", "showspectrumpic=s=900x420:legend=disabled:scale=log",
                         png.toString()).redirectErrorStream(true).start();
                 process.waitFor();
                 if (Files.isRegularFile(png)) {
@@ -332,8 +403,40 @@ final class TrackPicker {
                 }
                 Files.deleteIfExists(png);
             } catch (Exception ignored) {
-                // 没频谱也能用
+                // 没频谱也能看音符
             }
+        }
+
+        private int lowPitch() {
+            int low = 127;
+            for (TrackRow row : this.rows) {
+                if (!row.checked) {
+                    continue;
+                }
+                for (Score.Note note : row.part.notes) {
+                    low = Math.min(low, note.pitch());
+                }
+            }
+            if (low > 100) {
+                low = 48;
+            }
+            return Math.max(0, (low / 12) * 12 - 2);
+        }
+
+        private int highPitch() {
+            int high = 0;
+            for (TrackRow row : this.rows) {
+                if (!row.checked) {
+                    continue;
+                }
+                for (Score.Note note : row.part.notes) {
+                    high = Math.max(high, note.pitch());
+                }
+            }
+            if (high < 24) {
+                high = 84;
+            }
+            return Math.min(127, (high / 12) * 12 + 14);
         }
 
         @Override
@@ -343,83 +446,79 @@ final class TrackPicker {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             int width = getWidth();
             int height = getHeight();
-            int trackWidth = Math.max(50, width - HEADER_WIDTH);
-
-            g.setColor(new Color(0x181822));
-            g.fillRect(HEADER_WIDTH, 0, trackWidth, height);
+            int low = lowPitch();
+            int high = highPitch();
+            if (high <= low) {
+                high = low + 12;
+            }
+            int semitones = high - low;
+            int gridTop = TOP;
+            int gridHeight = Math.max(60, height - TOP - 6);
+            int gridLeft = KEY_WIDTH;
+            int gridWidth = Math.max(80, width - KEY_WIDTH - 4);
+            double rowHeight = gridHeight / (double) semitones;
 
             if (this.spectrum != null) {
-                g.setComposite(java.awt.AlphaComposite.SrcOver.derive(0.30f));
-                g.drawImage(this.spectrum, HEADER_WIDTH, TOP, trackWidth, height - TOP, null);
+                g.setComposite(java.awt.AlphaComposite.SrcOver.derive(0.28f));
+                g.drawImage(this.spectrum, gridLeft, gridTop, gridWidth, gridHeight, null);
                 g.setComposite(java.awt.AlphaComposite.SrcOver);
             }
 
-            g.setColor(new Color(0x3A3A4C));
-            g.drawLine(HEADER_WIDTH, TOP - 1, width, TOP - 1);
-            g.setFont(g.getFont().deriveFont(Font.PLAIN, 10.0f));
-            for (int step = 0; step <= 10; step++) {
-                int x = HEADER_WIDTH + trackWidth * step / 10;
-                g.drawLine(x, TOP - 5, x, TOP - 1);
-                if (step % 2 == 0) {
+            g.setFont(g.getFont().deriveFont(Font.PLAIN, 9.0f));
+            for (int pitch = low; pitch <= high; pitch++) {
+                int y = gridTop + (int) ((high - pitch) * rowHeight);
+                boolean isC = pitch % 12 == 0;
+                g.setColor(isC ? GRID_STRONG : GRID);
+                g.drawLine(gridLeft, y, gridLeft + gridWidth, y);
+                if (isC) {
+                    g.setColor(new Color(0x2E2E3C));
+                    g.fillRect(0, y - (int) rowHeight + 1, KEY_WIDTH - 2, (int) rowHeight - 1);
                     g.setColor(MUTED);
-                    g.drawString(clock(this.totalSeconds * step / 10.0), x + 3, TOP - 8);
-                    g.setColor(new Color(0x3A3A4C));
+                    g.drawString(noteName(pitch), 6, y + 3);
                 }
             }
 
-            for (int index = 0; index < this.rows.size(); index++) {
-                TrackRow row = this.rows.get(index);
-                int y = TOP + index * ROW_HEIGHT;
-                if (index % 2 == 1) {
-                    g.setColor(ROW_ALT);
-                    g.fillRect(0, y, width, ROW_HEIGHT);
-                }
-
-                // 勾选框
-                g.setColor(row.checked ? row.color : new Color(0x3A3A4C));
-                g.fillRoundRect(10, y + ROW_HEIGHT / 2 - 8, 16, 16, 4, 4);
-                // 色条
-                g.fillRoundRect(34, y + 12, 4, ROW_HEIGHT - 24, 2, 2);
-
-                g.setColor(row.checked ? TEXT : MUTED);
-                g.setFont(g.getFont().deriveFont(Font.PLAIN, 12.0f));
-                g.drawString(trim(row.name(), 13), 46, y + 20);
+            g.setColor(MUTED);
+            g.setFont(g.getFont().deriveFont(Font.PLAIN, 9.5f));
+            for (int step = 0; step <= 10; step++) {
+                int x = gridLeft + gridWidth * step / 10;
+                g.setColor(GRID_STRONG);
+                g.drawLine(x, gridTop, x, gridTop + gridHeight);
                 g.setColor(MUTED);
-                g.setFont(g.getFont().deriveFont(Font.PLAIN, 10.0f));
-                g.drawString(row.detail(), 46, y + 33);
-                g.setFont(g.getFont().deriveFont(Font.PLAIN, 10.0f));
+                g.drawString(clock(this.totalSeconds * step / 10.0), x + 3, TOP - 6);
+            }
 
-                // 音符：按时间画竖线，画的密度代表这一轨在这一段的活跃度
-                int barTop = y + 10;
-                int barHeight = ROW_HEIGHT - 20;
-                double secondsPerTick = 60.0 / (Math.max(120.0, 1.0) * 480.0);
-                for (Score.Note note : row.part.notes) {
-                    double seconds = note.start() * secondsPerTick;
-                    double ratio = seconds / this.totalSeconds;
-                    if (ratio < 0 || ratio > 1) {
-                        continue;
-                    }
-                    int x = HEADER_WIDTH + (int) (trackWidth * ratio);
-                    g.setColor(row.checked ? row.color : new Color(0x40404F));
-                    g.drawLine(x, barTop + 2, x, barTop + barHeight - 2);
+            for (TrackRow row : this.rows) {
+                if (!row.checked) {
+                    continue;
                 }
-
-                g.setColor(new Color(0x26, 0x26, 0x34));
-                g.drawLine(0, y + ROW_HEIGHT - 1, width, y + ROW_HEIGHT - 1);
+                boolean dim = this.focusRow != null && this.focusRow != row;
+                g.setColor(dim ? withAlpha(row.color, 0.25f) : row.color);
+                for (Score.Note note : row.part.notes) {
+                    double secondsPerTick = 60.0 / (120.0 * 480.0);
+                    double start = note.start() * secondsPerTick;
+                    double length = Math.max(0.04, note.duration() * secondsPerTick);
+                    int x = gridLeft + (int) (gridWidth * (start / this.totalSeconds));
+                    int w = Math.max(2, (int) (gridWidth * (length / this.totalSeconds)));
+                    int y = gridTop + (int) ((high - note.pitch()) * rowHeight);
+                    int h = Math.max(2, (int) Math.ceil(rowHeight) - 1);
+                    g.fillRoundRect(x, y, w, h, 3, 3);
+                }
             }
 
             if (this.progressSeconds > 0) {
-                int x = HEADER_WIDTH + (int) (trackWidth
+                int x = gridLeft + (int) (gridWidth
                         * Math.min(1, this.progressSeconds / this.totalSeconds));
                 g.setColor(new Color(0xFFD54A));
                 g.setStroke(new BasicStroke(1.6f));
-                g.drawLine(x, TOP - 4, x, height);
+                g.drawLine(x, gridTop, x, gridTop + gridHeight);
             }
             g.dispose();
         }
 
-        private static String trim(String text, int limit) {
-            return text.length() <= limit ? text : text.substring(0, limit - 1) + "…";
+        private static Color withAlpha(Color color, float alpha) {
+            return new Color(color.getRed(), color.getGreen(), color.getBlue(),
+                    Math.round(255 * alpha));
         }
     }
 }
