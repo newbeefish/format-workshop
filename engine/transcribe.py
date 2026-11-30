@@ -903,11 +903,15 @@ def main():
         if midi_output_needed(name, args.vocal) and name == "vocals":
             pass
 
-    # 3) 另存一份整段 MIDI（人声也算进去），给“总谱”用
-    if mix_output and stem_paths:
+    # 3) 整段 MIDI：只在"没有分出声部"或用户明确要 mix 时才跑。
+    #    以前每首歌跑完声部都要再整段跑一遍，而且走的是老的 transcribe_midi（不分块、
+    #    没有心跳），145 段一次性塞进 KV 缓存 -> 内存打满、看着像卡死。
+    need_mix = args.mode == "mix" or not any(t["source"] != "mix" for t in manifest["tracks"])
+    if need_mix and (mix_output or not stem_paths):
         try:
-            progress(92, "整段兜底扒谱…")
-            midi = transcribe_midi(wav, args.model, threads, device)
+            progress(92, "整段扒谱…")
+            midi = transcribe_with_heartbeat(wav, args.model, threads, device,
+                                             base, 8, "整段", started)
             path = write_part_midi(midi, os.path.join(args.out, "midi", "mix.mid"))
             manifest["tracks"].append({
                 "source": "mix",
@@ -918,6 +922,8 @@ def main():
             })
         except Exception as error:
             log("整段扒谱失败：" + repr(error))
+    elif any(t["source"] != "mix" for t in manifest["tracks"]):
+        log("声部已全部扒完，跳过整段扒谱（总谱由声部合并得到）")
 
     if not manifest["tracks"]:
         print("##ERROR 一个声部都没扒出来（看上面的报错，通常是模型权重缺失或文件不是音频）",
