@@ -384,7 +384,18 @@ final class ScoreView extends JPanel implements BoardView {
         this.advancedBox.setToolTipText("跑完弹窗自己挑轨道，可试听、看频谱");
         this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(11.0f));
         this.stemPickBox.setOpaque(false);
-        this.stemPickBox.setToolTipText("跑完把选中的乐器各导出一个无损 WAV");
+        this.stemPickBox.setToolTipText("勾选后立刻选乐器，跑完把选中的乐器导成无损 WAV");
+        this.stemPickBox.addActionListener(event -> {
+            if (!this.stemPickBox.isSelected()) {
+                return;
+            }
+            if (this.askStems()) {
+                this.appendLog("单轨导出：" + String.join(" + ", this.pickedStems)
+                        + (this.mergePicked ? "（合成一份文件）" : "（每个乐器各一个文件）"));
+            } else {
+                this.stemPickBox.setSelected(false);
+            }
+        });
         this.stemPickBox.setFont(this.stemPickBox.getFont().deriveFont(11.0f));
         options.add(this.stemPickBox);
         options.add(this.vocalBox);
@@ -919,7 +930,7 @@ final class ScoreView extends JPanel implements BoardView {
                         });
                 engine.logLines().forEach(this::appendLog);
                 // 勾了就单独导出一份纯净人声（Demucs 分离出来的 vocals 轨）
-                if (this.stemPickBox.isSelected() && this.askStems()) {
+                if (this.stemPickBox.isSelected()) {
                     StemEngine stemEngine = new StemEngine(engineDirectory(), this.tools.ffmpeg());
                     if (stemEngine.ready()) {
                         List<Path> stemFiles = stemEngine.run(source, output, StemEngine.Task.PICKED, "wav",
