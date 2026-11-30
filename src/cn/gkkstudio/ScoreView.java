@@ -63,6 +63,8 @@ final class ScoreView extends JPanel implements BoardView {
     /** "单独导出乐器…"时候选中的声部。 */
     private final java.util.Set<String> pickedStems = new java.util.LinkedHashSet<>(
             java.util.List.of("drums", "bass", "other"));
+    /** 选中的乐器是否合成一份文件。 */
+    private boolean mergePicked = true;
     private final JCheckBox melodyBox = new JCheckBox("只要主旋律（单声部，适合认歌）", false);
     private final JCheckBox advancedBox = new JCheckBox("高级：跑完自己挑轨道（可试听 + 看频谱）", false);
     private final JCheckBox midBox = new JCheckBox("MIDI", true);
@@ -678,11 +680,18 @@ final class ScoreView extends JPanel implements BoardView {
             panel.add(box);
             boxes.add(box);
         }
+        panel.add(javax.swing.Box.createVerticalStrut(8));
+        JCheckBox mergeBox = new JCheckBox("合成一份文件（选中的乐器混在一起，只出一个）",
+                this.mergePicked);
+        mergeBox.setOpaque(false);
+        panel.add(mergeBox);
+
         int choice = javax.swing.JOptionPane.showConfirmDialog(this, panel, "单独导出乐器",
                 javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE);
         if (choice != javax.swing.JOptionPane.OK_OPTION) {
             return false;
         }
+        this.mergePicked = mergeBox.isSelected();
         this.pickedStems.clear();
         for (JCheckBox box : boxes) {
             if (box.isSelected()) {
@@ -914,7 +923,7 @@ final class ScoreView extends JPanel implements BoardView {
                     StemEngine stemEngine = new StemEngine(engineDirectory(), this.tools.ffmpeg());
                     if (stemEngine.ready()) {
                         List<Path> stemFiles = stemEngine.run(source, output, StemEngine.Task.PICKED, "wav",
-                                List.copyOf(this.pickedStems),
+                                List.copyOf(this.pickedStems), this.mergePicked,
                                 (percent, message) -> this.appendLog("乐器 " + percent + "% " + message),
                                 this::appendLog, null);
                         for (Path stemFile : stemFiles) {

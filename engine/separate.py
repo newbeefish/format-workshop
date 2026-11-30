@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--format", default="wav", help="wav / mp3 / flac")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--merge", action="store_true",
+                        help="把 --stems 选中的声部合成一个文件，而不是各出一个")
     parser.add_argument("--manifest", default="")
     args = parser.parse_args()
 
@@ -142,8 +144,32 @@ def main():
     samplerate = separator.samplerate
     written = {}
 
+    if what == "picked" and args.merge:
+        # 只出一份：把选中的声部相加
+        mixed = None
+        used = []
+        for name in picked:
+            if name == "instrumental":
+                for stem_name, audio in stems.items():
+                    if stem_name == VOCAL_STEM:
+                        continue
+                    mixed = audio.clone() if mixed is None else mixed + audio
+                used.append("instrumental")
+            elif name in stems:
+                mixed = stems[name].clone() if mixed is None else mixed + stems[name]
+                used.append(name)
+            elif name in ("guitar", "piano"):
+                log("%s：这个模型没有分出该声部，跳过" % STEM_LABEL.get(name, name))
+        if mixed is None:
+            fail("没有可合并的声部")
+        target = os.path.join(args.out, "%s_自选乐器.%s" % (base, fmt))
+        write_audio(target, mixed, samplerate, args.ffmpeg, fmt)
+        written["自选乐器"] = target
+        log("合并：" + " + ".join(STEM_LABEL.get(name, name) for name in used))
+        progress(90, "写出合并文件")
+
     tasks = []
-    if what == "picked":
+    if what == "picked" and not args.merge:
         for name in picked:
             if name == "instrumental":
                 backing = None

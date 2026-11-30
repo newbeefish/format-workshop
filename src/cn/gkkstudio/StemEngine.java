@@ -70,11 +70,18 @@ final class StemEngine {
     List<Path> run(Path source, Path output, Task task, String format,
                    BiConsumer<Integer, String> progress, java.util.function.Consumer<String> log,
                    java.util.concurrent.atomic.AtomicBoolean cancel) throws Exception {
-        return run(source, output, task, format, List.of(), progress, log, cancel);
+        return run(source, output, task, format, List.of(), false, progress, log, cancel);
     }
 
     /** 同上，但可以指定要导出的声部（多选）：vocals / drums / bass / guitar / piano / other / instrumental。 */
     List<Path> run(Path source, Path output, Task task, String format, List<String> stems,
+                   BiConsumer<Integer, String> progress, java.util.function.Consumer<String> log,
+                   java.util.concurrent.atomic.AtomicBoolean cancel) throws Exception {
+        return run(source, output, task, format, stems, false, progress, log, cancel);
+    }
+
+    /** merge=true 时把 stems 里的声部相加成一份文件（<歌名>_自选乐器）。 */
+    List<Path> run(Path source, Path output, Task task, String format, List<String> stems, boolean merge,
                    BiConsumer<Integer, String> progress, java.util.function.Consumer<String> log,
                    java.util.concurrent.atomic.AtomicBoolean cancel) throws Exception {
         if (!ready()) {
@@ -94,6 +101,9 @@ final class StemEngine {
         if (stems != null && !stems.isEmpty()) {
             command.add("--stems");
             command.add(String.join(",", stems));
+        }
+        if (merge) {
+            command.add("--merge");
         }
 
         ProcessBuilder builder = new ProcessBuilder(command);
