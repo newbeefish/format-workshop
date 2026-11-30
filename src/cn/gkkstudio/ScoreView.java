@@ -52,7 +52,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JTable table = new JTable(this.model);
     private final List<Path> queue = new ArrayList<>();
 
-    private final JComboBox<ScoreEngine.Quality> qualityBox = new JComboBox<>(ScoreEngine.Quality.values());
+    private final JComboBox<ScoreEngine.Quality> qualityBox = new JComboBox<>();
     private final JComboBox<String> stemsBox = new JComboBox<>(new String[]{"单轨（混音一起扒·最快）", "2 声部（人声 / 伴奏）",
             "4 声部（人声 / 鼓 / 贝斯 / 其他）", "6 声部（+ 吉他 / 钢琴）"});
     private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
@@ -94,6 +94,7 @@ final class ScoreView extends JPanel implements BoardView {
         this.add(buildSettings(), BorderLayout.EAST);
         // 整个板块都能接拖放（之前只有别的板块能拖，扒谱板块拖进来没反应）
         this.setTransferHandler(new DropHandler());
+        fillQualities();
     }
 
     // ------------------------------------------------------------------ 接口
@@ -635,6 +636,15 @@ final class ScoreView extends JPanel implements BoardView {
             return false;
         } finally {
             this.progress.setIndeterminate(false);
+        }
+    }
+
+    /** 只把引擎目录里真有权重的档位放进下拉框。 */
+    private void fillQualities() {
+        java.util.List<ScoreEngine.Quality> list = ScoreEngine.available(engineDirectory());
+        this.qualityBox.setModel(new javax.swing.DefaultComboBoxModel<>(list.toArray(new ScoreEngine.Quality[0])));
+        if (list.size() == 1) {
+            this.qualityBox.setToolTipText("安装包只带了 MR-MT3 权重，所以只显示这一档");
         }
     }
 

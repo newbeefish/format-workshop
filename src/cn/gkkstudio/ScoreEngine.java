@@ -46,6 +46,47 @@ final class ScoreEngine {
         }
     }
 
+    /** 只列出引擎目录里真的有权重的档位（模型没打包就不列出来，免得选了直接报错）。 */
+    static java.util.List<Quality> available(Path engineDirectory) {
+        java.util.List<Quality> list = new java.util.ArrayList<>();
+        for (Quality quality : Quality.values()) {
+            if (hasWeights(engineDirectory, quality.model)) {
+                list.add(quality);
+            }
+        }
+        if (list.isEmpty()) {
+            list.add(Quality.FAST);
+        }
+        return list;
+    }
+
+    /** 权重在 models/mt3/<model>/ 下（MR-MT3 只要 mt3.pth，其他还要 config.json）。 */
+    static boolean hasWeights(Path engineDirectory, String model) {
+        if (engineDirectory == null) {
+            return false;
+        }
+        Path dir = engineDirectory.resolve("models").resolve("mt3").resolve(model);
+        if (!java.nio.file.Files.isDirectory(dir)) {
+            return false;
+        }
+        boolean hasCheckpoint = false;
+        boolean hasConfig = false;
+        try (var stream = java.nio.file.Files.list(dir)) {
+            for (Path path : stream.toList()) {
+                String name = path.getFileName().toString().toLowerCase();
+                if (name.endsWith(".pth") || name.endsWith(".pt") || name.endsWith(".bin")) {
+                    hasCheckpoint = true;
+                }
+                if (name.equals("config.json")) {
+                    hasConfig = true;
+                }
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+        return hasCheckpoint && (hasConfig || "mr_mt3".equals(model));
+    }
+
     /** 进度回调：百分比 + 说明。 */
     interface Listener {
 

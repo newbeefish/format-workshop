@@ -466,6 +466,18 @@ def get_model(model, device):
     try:
         _MODEL = load_model(model, device=device, auto_download=False)
     except Exception as error:
+        # 选了没打包的模型（例如 mt3_pytorch / yourmt3）：只要 MR-MT3 在就直接回退，
+        # 别让整首歌一个声部都扒不出来
+        fallback = "mr_mt3"
+        if model != fallback and os.path.isdir(os.path.join(ENGINE_ROOT, "models", "mt3", fallback)):
+            log(f"{model} 没有随包权重（{error}），自动改用 MR-MT3")
+            try:
+                _MODEL = load_model(fallback, device=device, auto_download=False)
+                _MODEL_NAME = fallback
+                log("模型加载完成（回退到 MR-MT3）")
+                return _MODEL
+            except Exception as fallback_error:
+                error = fallback_error
         raise RuntimeError(
             f"加载 {model} 权重失败：{error}。引擎应自带 models/mt3/{model}/ 下的权重，"
             "如果缺失请重装引擎文件（完整安装包已包含）") from error
@@ -840,6 +852,10 @@ def main():
         except Exception as error:
             log("整段扒谱失败：" + repr(error))
 
+    if not manifest["tracks"]:
+        print("##ERROR 一个声部都没扒出来（看上面的报错，通常是模型权重缺失或文件不是音频）",
+              flush=True)
+        raise SystemExit(1)
     manifest["seconds"] = round(time.time() - started, 1)
     manifest_path = args.manifest or os.path.join(args.out, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as handle:
