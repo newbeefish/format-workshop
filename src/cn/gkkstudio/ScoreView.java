@@ -332,12 +332,13 @@ final class ScoreView extends JPanel implements BoardView {
         UiKit.RoundedPanel card = new UiKit.RoundedPanel(java.awt.Color.WHITE, 24);
         card.setLayout(new BorderLayout(0, 12));
         card.setBorder(BorderFactory.createEmptyBorder(20, 20, 20, 20));
-        card.setPreferredSize(new Dimension(308, 0));
+        card.setPreferredSize(new Dimension(326, 0));
 
         JPanel body = new JPanel();
         body.setOpaque(false);
         body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
         body.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.setMaximumSize(new Dimension(268, Integer.MAX_VALUE));
 
         JLabel title = new JLabel("扒谱设置");
         title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 18.0f));
@@ -355,19 +356,23 @@ final class ScoreView extends JPanel implements BoardView {
         JPanel options = new JPanel(new java.awt.GridLayout(2, 2, 4, 2));
         options.setOpaque(false);
         options.setAlignmentX(Component.LEFT_ALIGNMENT);
-        options.setMaximumSize(new Dimension(268, 46));
+        options.setMaximumSize(new Dimension(268, 56));
         this.vocalBox.setOpaque(false);
+        this.vocalBox.setText("保留人声");
         this.vocalBox.setToolTipText("不勾则人声轨不导出（伴奏谱更干净）");
-        this.vocalBox.setFont(this.vocalBox.getFont().deriveFont(12.0f));
+        this.vocalBox.setFont(this.vocalBox.getFont().deriveFont(11.0f));
         this.vocalAudioBox.setOpaque(false);
+        this.vocalAudioBox.setText("人声 WAV");
         this.vocalAudioBox.setToolTipText("把分离出来的 vocals 轨单独存成 WAV");
-        this.vocalAudioBox.setFont(this.vocalAudioBox.getFont().deriveFont(12.0f));
+        this.vocalAudioBox.setFont(this.vocalAudioBox.getFont().deriveFont(11.0f));
         this.melodyBox.setOpaque(false);
+        this.melodyBox.setText("只要旋律");
         this.melodyBox.setToolTipText("只保留一条单声部旋律线，适合认歌");
-        this.melodyBox.setFont(this.melodyBox.getFont().deriveFont(12.0f));
+        this.melodyBox.setFont(this.melodyBox.getFont().deriveFont(11.0f));
         this.advancedBox.setOpaque(false);
+        this.advancedBox.setText("高级选轨");
         this.advancedBox.setToolTipText("跑完弹窗自己挑轨道，可试听、看频谱");
-        this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(12.0f));
+        this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(11.0f));
         options.add(this.vocalBox);
         options.add(this.vocalAudioBox);
         options.add(this.melodyBox);
@@ -380,10 +385,10 @@ final class ScoreView extends JPanel implements BoardView {
         formatLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(formatLabel);
         body.add(Box.createVerticalStrut(2));
-        JPanel formats = new JPanel(new java.awt.GridLayout(1, 5, 2, 0));
+        JPanel formats = new JPanel(new java.awt.GridLayout(2, 3, 2, 0));
         formats.setOpaque(false);
         formats.setAlignmentX(Component.LEFT_ALIGNMENT);
-        formats.setMaximumSize(new Dimension(268, 24));
+        formats.setMaximumSize(new Dimension(268, 40));
         this.midBox.setToolTipText("标准 MIDI（Type 1，多轨）");
         this.xmlBox.setToolTipText("MusicXML，MuseScore 等能打开");
         this.abcBox.setToolTipText("ABC 记谱（纯文本乐谱）");
@@ -401,11 +406,11 @@ final class ScoreView extends JPanel implements BoardView {
         JPanel outputRow = new JPanel(new java.awt.BorderLayout(4, 0));
         outputRow.setOpaque(false);
         outputRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-        outputRow.setMaximumSize(new Dimension(268, 28));
+        outputRow.setMaximumSize(new Dimension(268, 30));
         this.outputField.setText(this.rootDirectory.resolve("score").toString());
         this.outputField.setToolTipText("扒谱导出到哪个文件夹");
         this.outputField.setPreferredSize(new Dimension(228, 28));
-        this.outputField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
+        this.outputField.setMaximumSize(new Dimension(228, 28));
         JButton chooseOutput = UiKit.secondaryButton("…");
         chooseOutput.setToolTipText("更改文件夹");
         chooseOutput.setPreferredSize(new Dimension(36, 28));
@@ -425,8 +430,8 @@ final class ScoreView extends JPanel implements BoardView {
         this.logArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         JScrollPane logScroll = new JScrollPane(this.logArea);
         logScroll.setBorder(BorderFactory.createEmptyBorder());
-        logScroll.setPreferredSize(new Dimension(268, 40));
-        logScroll.setMaximumSize(new Dimension(268, 40));
+        logScroll.setPreferredSize(new Dimension(268, 80));
+        logScroll.setMaximumSize(new Dimension(268, Integer.MAX_VALUE));
         logScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(logScroll);
 
@@ -436,6 +441,7 @@ final class ScoreView extends JPanel implements BoardView {
         bodyScroll.setOpaque(false);
         bodyScroll.getViewport().setOpaque(false);
         bodyScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        bodyScroll.setPreferredSize(new Dimension(286, 0));
         bodyScroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
         bodyScroll.getVerticalScrollBar().setUnitIncrement(16);
         bodyScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -481,15 +487,15 @@ final class ScoreView extends JPanel implements BoardView {
         caption.setForeground(UiKit.MUTED);
         caption.setToolTipText(tooltip);
         row.add(caption, BorderLayout.NORTH);
-        field.setPreferredSize(new Dimension(268, 28));
-        field.setMinimumSize(new Dimension(180, 28));
-        field.setMaximumSize(new Dimension(268, 28));
+        field.setPreferredSize(new Dimension(268, 32));
+        field.setMinimumSize(new Dimension(180, 32));
+        field.setMaximumSize(new Dimension(268, 32));
         if (field instanceof javax.swing.JComboBox<?> combo) {
             combo.setPrototypeDisplayValue(null);
         }
         field.setToolTipText(tooltip);
         row.add(field, BorderLayout.CENTER);
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 46));
+        row.setMaximumSize(new Dimension(268, 54));
         return row;
     }
 
