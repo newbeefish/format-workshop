@@ -357,6 +357,7 @@ final class ScoreView extends JPanel implements BoardView {
         options.setOpaque(false);
         options.setAlignmentX(Component.LEFT_ALIGNMENT);
         options.setMaximumSize(new Dimension(268, 56));
+        options.setMinimumSize(new Dimension(268, 44));
         this.vocalBox.setOpaque(false);
         this.vocalBox.setText("保留人声");
         this.vocalBox.setToolTipText("不勾则人声轨不导出（伴奏谱更干净）");
@@ -380,6 +381,9 @@ final class ScoreView extends JPanel implements BoardView {
         body.add(options);
         body.add(Box.createVerticalStrut(3));
 
+        body.add(this.row("线程数", this.threadsSpinner, "CPU 线程越多越快（建议核心数的一半）"));
+        body.add(Box.createVerticalStrut(4));
+
         JLabel formatLabel = new JLabel("导出格式");
         formatLabel.setForeground(UiKit.MUTED);
         formatLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -389,6 +393,7 @@ final class ScoreView extends JPanel implements BoardView {
         formats.setOpaque(false);
         formats.setAlignmentX(Component.LEFT_ALIGNMENT);
         formats.setMaximumSize(new Dimension(268, 40));
+        formats.setMinimumSize(new Dimension(268, 32));
         this.midBox.setToolTipText("标准 MIDI（Type 1，多轨）");
         this.xmlBox.setToolTipText("MusicXML，MuseScore 等能打开");
         this.abcBox.setToolTipText("ABC 记谱（纯文本乐谱）");
@@ -430,10 +435,12 @@ final class ScoreView extends JPanel implements BoardView {
         this.logArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         JScrollPane logScroll = new JScrollPane(this.logArea);
         logScroll.setBorder(BorderFactory.createEmptyBorder());
-        logScroll.setPreferredSize(new Dimension(268, 80));
-        logScroll.setMaximumSize(new Dimension(268, Integer.MAX_VALUE));
+        logScroll.setPreferredSize(new Dimension(268, 96));
+        logScroll.setMaximumSize(new Dimension(268, 240));
         logScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(logScroll);
+        // 多余的高度交给这块空白，避免 BoxLayout 去挤压别的控件（以前线程数那一整行会被压没）
+        body.add(Box.createVerticalGlue());
 
         // 内容偶尔还会比卡片高一点点：套一层透明滚动条，永远不裁切
         JScrollPane bodyScroll = new JScrollPane(body);
@@ -496,6 +503,7 @@ final class ScoreView extends JPanel implements BoardView {
         field.setToolTipText(tooltip);
         row.add(field, BorderLayout.CENTER);
         row.setMaximumSize(new Dimension(268, 54));
+        row.setMinimumSize(new Dimension(268, 40));
         return row;
     }
 
