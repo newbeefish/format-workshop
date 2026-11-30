@@ -67,6 +67,21 @@ final class MediaEngine implements AutoCloseable {
         return this.tools.ffmpeg();
     }
 
+    /** 引擎目录（python / models / separate.py 都在这里）。 */
+    Path engineDirectory() {
+        Path ffmpeg = this.tools.ffmpeg();
+        if (ffmpeg != null && ffmpeg.getParent() != null) {
+            Path tools = ffmpeg.getParent();
+            Path candidate = tools.getParent() == null ? null : tools.getParent().resolve("engine");
+            if (candidate != null && java.nio.file.Files.isDirectory(candidate)) {
+                return candidate;
+            }
+        }
+        return Path.of(System.getProperty("user.home"))
+                .resolve("AppData").resolve("Local").resolve("Programs")
+                .resolve("格式作坊").resolve("app").resolve("engine");
+    }
+
     /** 用 ffmpeg -i 探测文件里有没有视频/音频流（用于接纳任意 FFmpeg 能读的格式）。 */
     static boolean hasStream(Path ffmpeg, Path file, boolean needAudio) {
         if (ffmpeg == null) {

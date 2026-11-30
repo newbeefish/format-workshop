@@ -96,6 +96,9 @@ final class ConversionView extends JPanel {
     private JLabel codecLabel;
     private JComboBox<Object> sizeBox;
     private JComboBox<Object> qualityBox;
+    /** 音频板块的"处理方式"：转换格式 / 提取人声 / 提取伴奏 / 人声+伴奏。 */
+    private final JComboBox<Object> taskBox = new JComboBox<>(new Object[]{
+            "转换格式（普通）", StemEngine.Task.VOCALS, StemEngine.Task.INSTRUMENTAL, StemEngine.Task.BOTH});
     private JLabel sizeLabel;
     private JLabel qualityLabel;
     private final JLabel hintLabel = new JLabel();
@@ -308,6 +311,19 @@ final class ConversionView extends JPanel {
         title.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(title);
         body.add(Box.createVerticalStrut(12));
+
+        if (this.mode == Mode.AUDIO) {
+            JLabel taskLabel = UiKit.inspectorLabel("处理方式");
+            taskLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+            body.add(taskLabel);
+            body.add(Box.createVerticalStrut(6));
+            this.taskBox.setMaximumSize(new Dimension(Integer.MAX_VALUE, 34));
+            this.taskBox.setPreferredSize(new Dimension(244, 32));
+            this.taskBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+            this.taskBox.setToolTipText("提取人声 / 伴奏会走 Demucs 分离，输出音频文件，几秒到一分钟");
+            body.add(this.taskBox);
+            body.add(Box.createVerticalStrut(9));
+        }
 
         body.add(UiKit.inspectorLabel(this.mode.formatLabel()));
         body.add(Box.createVerticalStrut(7));
@@ -581,6 +597,10 @@ final class ConversionView extends JPanel {
         if (this.running) {
             return;
         }
+        if (this.mode == Mode.AUDIO && this.taskBox.getSelectedIndex() > 0) {
+            this.startStemTask();
+            return;
+        }
         if (this.items.isEmpty()) {
             JOptionPane.showMessageDialog(this, "请先添加需要转换的文件。", "还没有文件", JOptionPane.WARNING_MESSAGE);
             return;
@@ -605,6 +625,110 @@ final class ConversionView extends JPanel {
         }));
     }
 
+    /** 提取人声 / 伴奏：走引擎的 Demucs 分离，输出音频文件。 */
+    private void startStemTask() {
+        if (this.items.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "请先添加需要处理的音频。", "还没有文件",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        Object selected = this.taskBox.getSelectedItem();
+        StemEngine.Task task = selected instanceof StemEngine.Task value ? value : StemEngine.Task.BOTH;
+        Path output = this.resolveOutputDirectory();
+        if (output == null) {
+            JOptionPane.showMessageDialog(this, "请先选择输出文件夹。", "还没有输出目录",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        String format = this.stemFormat();
+        StemEngine stemEngine = new StemEngine(this.engine.engineDirectory(), this.engine.ffmpegPath());
+        if (!stemEngine.ready()) {
+            JOptionPane.showMessageDialog(this, "引擎缺少分离组件（separate.py），重装引擎文件即可。",
+                    "不能分离", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        this.running = true;
+        this.setControlsRunning(true);
+        this.summaryLabel.setText("正在分离… 0%");
+        Thread worker = new Thread(() -> {
+            int done = 0;
+            int failed = 0;
+            for (TransferItem item : List.copyOf(this.items)) {
+                if (!this.running) {
+                    break;
+                }
+                item.state = TransferItem.State.CONVERTING;
+                item.progress = 0;
+                item.detail = "分离中";
+                SwingUtilities.invokeLater(() -> {
+                    int index = this.items.indexOf(item);
+                    if (index >= 0) {
+                        this.tableModel.fireTableRowsUpdated(index, index);
+                    }
+                });
+                try {
+                    List<Path> outputs = stemEngine.run(item.source, output, task, format,
+                            (percent, message) -> SwingUtilities.invokeLater(() -> {
+                                item.progress = percent;
+                                item.detail = message.isBlank() ? "分离中" : message;
+                                int index = this.items.indexOf(item);
+                                if (index >= 0) {
+                                    this.tableModel.fireTableRowsUpdated(index, index);
+                                }
+                                this.overallProgress.setValue(percent);
+                                this.summaryLabel.setText("正在分离… " + percent + "%");
+                            }),
+                            line -> {
+                            }, null);
+                    if (outputs.isEmpty()) {
+                        throw new IllegalStateException("没有生成文件");
+                    }
+                    item.state = TransferItem.State.DONE;
+                    item.progress = 100;
+                    item.output = outputs.get(0);
+                    item.detail = outputs.size() > 1 ? "人声 + 伴奏" : "已分离";
+                    done++;
+                } catch (Exception error) {
+                    item.state = TransferItem.State.FAILED;
+                    item.detail = "失败：" + (error.getMessage() == null ? error.toString() : error.getMessage());
+                    failed++;
+                }
+                SwingUtilities.invokeLater(() -> {
+                    int index = this.items.indexOf(item);
+                    if (index >= 0) {
+                        this.tableModel.fireTableRowsUpdated(index, index);
+                    }
+                    this.refreshSummary();
+                });
+            }
+            int finishedDone = done;
+            int finishedFailed = failed;
+            SwingUtilities.invokeLater(() -> {
+                this.running = false;
+                this.setControlsRunning(false);
+                this.overallProgress.setValue(0);
+                this.summaryLabel.setText("完成 " + finishedDone + " 个"
+                        + (finishedFailed > 0 ? "，失败 " + finishedFailed + " 个" : ""));
+                this.refreshSummary();
+                Toolkit.getDefaultToolkit().beep();
+            });
+        }, "stem-separator");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /** 分离输出用什么格式：跟着"格式"下拉走，只认 wav / mp3 / flac。 */
+    private String stemFormat() {
+        Object target = this.formatBox.getSelectedItem();
+        if (target instanceof Targets.Target value) {
+            String extension = value.extension();
+            if ("mp3".equals(extension) || "flac".equals(extension) || "wav".equals(extension)) {
+                return extension;
+            }
+        }
+        return "wav";
+    }
+
     private void setControlsRunning(boolean busy) {
         this.startButton.setEnabled(!busy);
         this.cancelButton.setVisible(busy);
@@ -617,6 +741,7 @@ final class ConversionView extends JPanel {
         this.qualityBox.setEnabled(!busy && this.qualityEnabled());
         this.codecBox.setEnabled(!busy && this.codecBox.getItemCount() > 1);
         this.concurrencySpinner.setEnabled(!busy);
+        this.taskBox.setEnabled(!busy);
         this.sourceDirectory.setEnabled(!busy);
         this.outputField.setEnabled(!busy && !this.sourceDirectory.isSelected());
         this.browseButton.setEnabled(!busy && !this.sourceDirectory.isSelected());
