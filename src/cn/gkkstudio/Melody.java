@@ -14,11 +14,11 @@ import java.util.List;
 final class Melody {
 
     /** 太短的音直接丢（秒）。 */
-    private static final double MIN_LENGTH_SECONDS = 0.05;
+    private static final double MIN_LENGTH_SECONDS = 0.035;
     /** 允许的轻微重叠（秒）。 */
     private static final double TOLERANCE_SECONDS = 0.05;
     /** 两个音之间小于这个间隙就当作连奏，把前一个音延过去（旋律听着不再"缺音"）。 */
-    private static final double FILL_GAP_SECONDS = 0.12;
+    private static final double FILL_GAP_SECONDS = 0.2;
     /** 同一个 60ms 窗口里只留最高的那个音（琶音/装饰音不当作旋律）。 */
     private static final double ONSET_WINDOW_SECONDS = 0.06;
 
@@ -109,7 +109,7 @@ final class Melody {
                 pitches.add(note.pitch());
             }
             pitches.sort(Comparator.naturalOrder());
-            int median = pitches.get(pitches.size() / 2);
+            int median = pitches.get(pitches.size() / 2) - 6;
             List<Score.Note> filtered = new ArrayList<>();
             for (Score.Note note : melody) {
                 if (note.pitch() >= median - 14) {

@@ -745,9 +745,9 @@ def transcribe_basic_pitch(wav, out_midi, label, base, span, started, program=0)
     try:
         _model_output, _midi, note_events = predict(
             temp_path,
-            onset_threshold=0.45,
-            frame_threshold=0.25,
-            minimum_note_length=50,
+            onset_threshold=0.35,
+            frame_threshold=0.18,
+            minimum_note_length=40,
             minimum_frequency=40,
             maximum_frequency=2000,
         )

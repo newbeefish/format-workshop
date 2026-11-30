@@ -149,7 +149,7 @@ final class ScoreView extends JPanel implements BoardView {
     @Override
     public Path outputDirectory() {
         String text = this.outputField.getText().trim();
-        return text.isEmpty() ? this.rootDirectory.resolve("score") : Path.of(text);
+        return text.isEmpty() ? this.rootDirectory.resolve("output") : Path.of(text);
     }
 
     @Override
@@ -438,7 +438,7 @@ final class ScoreView extends JPanel implements BoardView {
         outputRow.setOpaque(false);
         outputRow.setAlignmentX(Component.LEFT_ALIGNMENT);
         outputRow.setMaximumSize(new Dimension(268, 30));
-        this.outputField.setText(this.rootDirectory.resolve("score").toString());
+        this.outputField.setText(this.rootDirectory.resolve("output").toString());
         this.outputField.setToolTipText("扒谱导出到哪个文件夹");
         this.outputField.setPreferredSize(new Dimension(228, 28));
         this.outputField.setMaximumSize(new Dimension(228, 28));
@@ -746,7 +746,7 @@ final class ScoreView extends JPanel implements BoardView {
             return;
         }
         Path output = Path.of(this.outputField.getText().trim().isEmpty()
-                ? this.rootDirectory.resolve("score").toString() : this.outputField.getText().trim());
+                ? this.rootDirectory.resolve("output").toString() : this.outputField.getText().trim());
         try {
             Files.createDirectories(output);
         } catch (Exception exception) {
@@ -1000,6 +1000,10 @@ final class ScoreView extends JPanel implements BoardView {
                 double seconds = (System.currentTimeMillis() - started) / 1000.0;
                 this.appendLog(String.format("完成：%d 条轨、%d 个音，用时 %.0f 秒，导出 %d 个文件（外加每轨 %d 份）",
                         score.nonEmpty().size(), score.noteCount(), seconds, exported, score.nonEmpty().size()));
+                // 全部导出完了：把 <名字>_中间文件 删掉，输出目录只留成品
+                if (!"1".equals(System.getenv("FW_KEEP_WORK"))) {
+                    deleteTree(workDir);
+                }
                 SwingUtilities.invokeLater(() -> {
                     this.model.setValueAt("完成", row, 2);
                     this.model.setValueAt("100%", row, 3);
