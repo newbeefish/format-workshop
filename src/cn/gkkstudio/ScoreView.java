@@ -340,48 +340,50 @@ final class ScoreView extends JPanel implements BoardView {
         body.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         JLabel title = new JLabel("扒谱设置");
-        title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 20.0f));
+        title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 18.0f));
         title.setForeground(UiKit.TEXT);
         title.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(title);
-        body.add(Box.createVerticalStrut(10));
+        body.add(Box.createVerticalStrut(4));
 
         body.add(this.row("质量", this.qualityBox, "越高越准也越慢"));
-        body.add(Box.createVerticalStrut(6));
+        body.add(Box.createVerticalStrut(2));
         body.add(this.row("声部", this.stemsBox, "决定要不要分离人声/鼓/贝斯"));
-        body.add(Box.createVerticalStrut(8));
+        body.add(Box.createVerticalStrut(2));
         body.add(this.row("合并轨道", this.mergeBox, "超过上限时按家族合并"));
-        this.advancedBox.setAlignmentX(Component.LEFT_ALIGNMENT);
-        this.advancedBox.setOpaque(false);
-        body.add(this.advancedBox);
-        body.add(Box.createVerticalStrut(6));
-        this.vocalAudioBox.setAlignmentX(Component.LEFT_ALIGNMENT);
-        this.vocalAudioBox.setOpaque(false);
-        body.add(this.vocalAudioBox);
-        body.add(Box.createVerticalStrut(6));
-        this.melodyBox.setAlignmentX(Component.LEFT_ALIGNMENT);
-        this.melodyBox.setOpaque(false);
-        body.add(this.melodyBox);
-        body.add(Box.createVerticalStrut(6));
-        body.add(Box.createVerticalStrut(8));
-        body.add(this.row("线程数", this.threadsSpinner, "CPU 线程越多越快（建议核心数一半）"));
-        body.add(Box.createVerticalStrut(10));
-
+        // 四个勾选项挤成 2×2，省下三行高度
+        JPanel options = new JPanel(new java.awt.GridLayout(2, 2, 4, 2));
+        options.setOpaque(false);
+        options.setAlignmentX(Component.LEFT_ALIGNMENT);
+        options.setMaximumSize(new Dimension(268, 46));
         this.vocalBox.setOpaque(false);
-        this.vocalBox.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.vocalBox.setToolTipText("不勾则人声轨不导出（伴奏谱更干净）");
-        body.add(this.vocalBox);
-        body.add(Box.createVerticalStrut(10));
+        this.vocalBox.setFont(this.vocalBox.getFont().deriveFont(12.0f));
+        this.vocalAudioBox.setOpaque(false);
+        this.vocalAudioBox.setToolTipText("把分离出来的 vocals 轨单独存成 WAV");
+        this.vocalAudioBox.setFont(this.vocalAudioBox.getFont().deriveFont(12.0f));
+        this.melodyBox.setOpaque(false);
+        this.melodyBox.setToolTipText("只保留一条单声部旋律线，适合认歌");
+        this.melodyBox.setFont(this.melodyBox.getFont().deriveFont(12.0f));
+        this.advancedBox.setOpaque(false);
+        this.advancedBox.setToolTipText("跑完弹窗自己挑轨道，可试听、看频谱");
+        this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(12.0f));
+        options.add(this.vocalBox);
+        options.add(this.vocalAudioBox);
+        options.add(this.melodyBox);
+        options.add(this.advancedBox);
+        body.add(options);
+        body.add(Box.createVerticalStrut(3));
 
         JLabel formatLabel = new JLabel("导出格式");
         formatLabel.setForeground(UiKit.MUTED);
         formatLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(formatLabel);
-        body.add(Box.createVerticalStrut(4));
-        JPanel formats = new JPanel(new java.awt.GridLayout(2, 3, 4, 2));
+        body.add(Box.createVerticalStrut(2));
+        JPanel formats = new JPanel(new java.awt.GridLayout(1, 5, 2, 0));
         formats.setOpaque(false);
         formats.setAlignmentX(Component.LEFT_ALIGNMENT);
-        formats.setMaximumSize(new Dimension(268, 56));
+        formats.setMaximumSize(new Dimension(268, 24));
         this.midBox.setToolTipText("标准 MIDI（Type 1，多轨）");
         this.xmlBox.setToolTipText("MusicXML，MuseScore 等能打开");
         this.abcBox.setToolTipText("ABC 记谱（纯文本乐谱）");
@@ -389,29 +391,30 @@ final class ScoreView extends JPanel implements BoardView {
         this.txtBox.setToolTipText("简谱文本，方便手改");
         for (JCheckBox box : new JCheckBox[]{this.midBox, this.xmlBox, this.abcBox, this.lyBox, this.txtBox}) {
             box.setOpaque(false);
-            box.setFont(box.getFont().deriveFont(12.0f));
+            box.setFont(box.getFont().deriveFont(11.0f));
             formats.add(box);
         }
         body.add(formats);
-        body.add(Box.createVerticalStrut(8));
+        body.add(Box.createVerticalStrut(4));
 
-        JLabel outputLabel = new JLabel("保存位置");
-        outputLabel.setForeground(UiKit.MUTED);
-        outputLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        body.add(outputLabel);
-        body.add(Box.createVerticalStrut(3));
+        // 保存位置：路径框 + "…" 按钮并排，省掉标题行
+        JPanel outputRow = new JPanel(new java.awt.BorderLayout(4, 0));
+        outputRow.setOpaque(false);
+        outputRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+        outputRow.setMaximumSize(new Dimension(268, 28));
         this.outputField.setText(this.rootDirectory.resolve("score").toString());
-        this.outputField.setMaximumSize(new Dimension(268, 34));
-        this.outputField.setPreferredSize(new Dimension(268, 34));
-        this.outputField.setAlignmentX(Component.LEFT_ALIGNMENT);
-        body.add(this.outputField);
-        body.add(Box.createVerticalStrut(6));
-        JButton chooseOutput = UiKit.secondaryButton("更改文件夹…");
-        chooseOutput.setAlignmentX(Component.LEFT_ALIGNMENT);
-        chooseOutput.setMaximumSize(new Dimension(268, 34));
+        this.outputField.setToolTipText("扒谱导出到哪个文件夹");
+        this.outputField.setPreferredSize(new Dimension(228, 28));
+        this.outputField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
+        JButton chooseOutput = UiKit.secondaryButton("…");
+        chooseOutput.setToolTipText("更改文件夹");
+        chooseOutput.setPreferredSize(new Dimension(36, 28));
+        chooseOutput.setMaximumSize(new Dimension(36, 28));
         chooseOutput.addActionListener(event -> this.chooseOutput());
-        body.add(chooseOutput);
-        body.add(Box.createVerticalStrut(10));
+        outputRow.add(this.outputField, java.awt.BorderLayout.CENTER);
+        outputRow.add(chooseOutput, java.awt.BorderLayout.EAST);
+        body.add(outputRow);
+        body.add(Box.createVerticalStrut(4));
 
         this.statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.logArea.setEditable(false);
@@ -422,12 +425,21 @@ final class ScoreView extends JPanel implements BoardView {
         this.logArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         JScrollPane logScroll = new JScrollPane(this.logArea);
         logScroll.setBorder(BorderFactory.createEmptyBorder());
-        logScroll.setPreferredSize(new Dimension(268, 60));
-        logScroll.setMaximumSize(new Dimension(268, 60));
+        logScroll.setPreferredSize(new Dimension(268, 40));
+        logScroll.setMaximumSize(new Dimension(268, 40));
         logScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(logScroll);
 
-        card.add(body, BorderLayout.CENTER);
+        // 内容偶尔还会比卡片高一点点：套一层透明滚动条，永远不裁切
+        JScrollPane bodyScroll = new JScrollPane(body);
+        bodyScroll.setBorder(BorderFactory.createEmptyBorder());
+        bodyScroll.setOpaque(false);
+        bodyScroll.getViewport().setOpaque(false);
+        bodyScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        bodyScroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
+        bodyScroll.getVerticalScrollBar().setUnitIncrement(16);
+        bodyScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
+        card.add(bodyScroll, BorderLayout.CENTER);
 
         JPanel bottom = new JPanel();
         bottom.setOpaque(false);
@@ -469,15 +481,15 @@ final class ScoreView extends JPanel implements BoardView {
         caption.setForeground(UiKit.MUTED);
         caption.setToolTipText(tooltip);
         row.add(caption, BorderLayout.NORTH);
-        field.setPreferredSize(new Dimension(268, 34));
-        field.setMinimumSize(new Dimension(180, 34));
-        field.setMaximumSize(new Dimension(268, 34));
+        field.setPreferredSize(new Dimension(268, 28));
+        field.setMinimumSize(new Dimension(180, 28));
+        field.setMaximumSize(new Dimension(268, 28));
         if (field instanceof javax.swing.JComboBox<?> combo) {
             combo.setPrototypeDisplayValue(null);
         }
         field.setToolTipText(tooltip);
         row.add(field, BorderLayout.CENTER);
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 60));
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 46));
         return row;
     }
 
