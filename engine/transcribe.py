@@ -401,6 +401,15 @@ def transcribe_with_heartbeat_single(path, model, threads, device, base, span, l
 
     instance = get_model(model, device)
     audio_seconds = len(audio) / 16000.0
+
+    # YourMT3 这类适配器有自己的 transcribe 管线（不走 model.generate），直接用它
+    if not hasattr(getattr(instance, "model", None), "generate"):
+        log(f"{label} 用适配器自带的转写流程（{type(instance).__name__}）")
+        progress(base, f"{label} 转写中…")
+        result = instance.transcribe(audio, sr=16000)
+        progress(base + max(1, span), f"{label} 完成")
+        return result
+
     original_forward = instance.forward
     original_generate = instance.model.generate
 
@@ -513,6 +522,29 @@ _MODEL = None
 _MODEL_NAME = None
 
 
+def find_checkpoint(model):
+    """在 models/mt3/<model>/ 下找权重文件（.ckpt / .pth），支持子目录。"""
+    root = os.path.join(ENGINE_ROOT, "models", "mt3", model)
+    if not os.path.isdir(root):
+        return None
+    candidates = []
+    for current, _dirs, files in os.walk(root):
+        for name in files:
+            if name.endswith((".ckpt", ".pth", ".bin")):
+                candidates.append(os.path.join(current, name))
+    if not candidates:
+        return None
+    # 优先 last.ckpt / 体积最大的
+    # YourMT3 这类适配器要从文件名里认模型名，所以优先带长名字的权重
+    def rank(item):
+        name = os.path.basename(item)
+        long_name = 0 if len(name) > 20 else 1
+        biggest = -os.path.getsize(item)
+        return (long_name, biggest)
+    candidates.sort(key=rank)
+    return candidates[0]
+
+
 def get_model(model, device):
     """同一个进程里只加载一次权重（每个声部都重新加载会很慢）。"""
     global _MODEL, _MODEL_NAME
@@ -526,7 +558,11 @@ def get_model(model, device):
     log(f"加载模型 {model}（权重目录 {checkpoint_dir}）")
     _load_started = time.time()
     try:
-        _MODEL = load_model(model, device=device, auto_download=False)
+        checkpoint = find_checkpoint(model)
+        if checkpoint:
+            log(f"{model} 权重：{os.path.basename(checkpoint)}")
+        _MODEL = load_model(model, checkpoint_path=checkpoint, device=device,
+                            auto_download=False)
     except Exception as error:
         # 选了没打包的模型（例如 mt3_pytorch / yourmt3）：只要 MR-MT3 在就直接回退，
         # 别让整首歌一个声部都扒不出来
@@ -744,9 +780,39 @@ def transcribe_midi(midi_wav, model, threads, device):
     return instance.transcribe(audio, sr=16000)
 
 
-def write_part_midi(midi, path):
+def detect_bpm(wav, fallback=120.0):
+    """用 librosa 估一下速度；估不出来就用 120。"""
+    try:
+        import librosa
+        import numpy as np
+
+        audio, sr = librosa.load(wav, sr=22050, mono=True)
+        if audio.size < sr:
+            return fallback
+        tempo, _beats = librosa.beat.beat_track(y=audio, sr=sr)
+        value = float(np.atleast_1d(tempo)[0])
+        while value < 60:
+            value *= 2
+        while value > 200:
+            value /= 2
+        return value if value > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def quantize_seconds(value, grid):
+    """把秒吸附到最近的网格点。"""
+    if grid <= 0:
+        return value
+    return round(value / grid) * grid
+
+
+def write_part_midi(midi, path, bpm=None, subdivision=4):
     """统一重写成 120 BPM / 480 PPQ 的 MIDI：把秒换算成 tick，
-    这样 Java 端读出来的时长、小节才对得上（引擎原生 MIDI 的 PPQ 是它自己的）。"""
+    这样 Java 端读出来的时长、小节才对得上（引擎原生 MIDI 的 PPQ 是它自己的）。
+
+    bpm 给了就把音符吸附到那个速度的 subdivision 分音符网格（4 = 十六分音符）：
+    谱面立刻从"歪歪扭扭"变成能对齐小节的样子。"""
     import mido
     import pretty_midi
 
@@ -759,6 +825,15 @@ def write_part_midi(midi, path):
     def to_tick(seconds):
         return max(0, int(round(seconds / seconds_per_tick)))
 
+    grid = 0.0
+    if bpm and bpm > 0 and subdivision > 0:
+        grid = 60.0 / float(bpm) / float(subdivision)
+
+    def snap(value):
+        if grid <= 0:
+            return value
+        return round(value / grid) * grid
+
     out = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
     for index, instrument in enumerate(pretty.instruments):
         track = mido.MidiTrack()
@@ -769,8 +844,10 @@ def write_part_midi(midi, path):
                                   program=max(0, min(127, instrument.program)), time=0))
         events = []
         for note in instrument.notes:
-            events.append((to_tick(note.start), 1, note.pitch, max(1, min(127, note.velocity))))
-            events.append((to_tick(max(note.end, note.start + 0.02)), 0, note.pitch, 0))
+            start = snap(note.start)
+            end = max(snap(note.end), start + (grid if grid > 0 else 0.02))
+            events.append((to_tick(start), 1, note.pitch, max(1, min(127, note.velocity))))
+            events.append((to_tick(end), 0, note.pitch, 0))
         events.sort(key=lambda item: (item[0], item[1]))
         now = 0
         for tick, kind, pitch, velocity in events:
@@ -871,6 +948,13 @@ def main():
         print("##ERROR " + hint, flush=True)
         return 2
 
+    detected_bpm = None
+    try:
+        detected_bpm = detect_bpm(wav)
+        log("检测到速度 %.1f BPM，音符会对齐到十六分音符网格" % detected_bpm)
+    except Exception as bpm_error:
+        log("速度检测失败（%r），不做量化" % (bpm_error,))
+
     import torch
     torch.set_num_threads(max(1, threads))
 
@@ -956,7 +1040,8 @@ def main():
             log(f"{name} 扒谱失败：{repr(error)}")
             traceback.print_exc()
             continue
-        midi_path = write_part_midi(midi, os.path.join(args.out, "midi", f"{name}.mid"))
+        midi_path = write_part_midi(midi, os.path.join(args.out, "midi", f"{name}.mid"),
+                                    bpm=detected_bpm)
         parts = describe_midi_file(midi_path)
         manifest["tracks"].append({
             "source": name,
@@ -979,7 +1064,8 @@ def main():
             progress(92, "整段扒谱…")
             midi = transcribe_with_heartbeat(wav, args.model, threads, device,
                                              base, 8, "整段", started)
-            path = write_part_midi(midi, os.path.join(args.out, "midi", "mix.mid"))
+            path = write_part_midi(midi, os.path.join(args.out, "midi", "mix.mid"),
+                                   bpm=detected_bpm)
             manifest["tracks"].append({
                 "source": "mix",
                 "label": "整段",
