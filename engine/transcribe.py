@@ -680,6 +680,56 @@ def transcribe_with_heartbeat(path, model, threads, device, base, span, label, s
     return transcribe_batched(path, model, threads, device, base, span, label, started)
 
 
+def basic_pitch_available():
+    """basic-pitch（Spotify，Apache-2.0）在不在：单乐器转写比 MT3 准，模型只有 0.2 MB。"""
+    try:
+        import basic_pitch  # noqa: F401
+        import onnxruntime  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def transcribe_basic_pitch(wav, out_midi, label, base, span, started):
+    """用 basic-pitch 转一段单乐器音频，写成分声部 MIDI。"""
+    import librosa
+    import mido
+    import numpy as np
+    from basic_pitch.inference import predict
+
+    progress(base, f"{label} basic-pitch 转写…")
+    # basic-pitch 内部会按 22050 重采样，这里先统一读一遍，省得它再抱怨
+    audio, _ = librosa.load(wav, sr=22050, mono=True)
+    audio = np.ascontiguousarray(audio, dtype=np.float32)
+    import tempfile
+    handle, temp_path = tempfile.mkstemp(suffix=".wav")
+    os.close(handle)
+    import soundfile as sf
+    sf.write(temp_path, audio, 22050, subtype="PCM_16")
+    try:
+        _model_output, _midi, note_events = predict(
+            temp_path,
+            onset_threshold=0.5,
+            frame_threshold=0.3,
+            minimum_note_length=80,
+            minimum_frequency=40,
+            maximum_frequency=2000,
+        )
+    finally:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+    collected = []
+    for start, end, pitch, amplitude, _bend in note_events:
+        velocity = int(max(20, min(127, round(float(amplitude) * 127))))
+        collected.append((int(pitch), float(start), float(max(end, start + 0.05)), velocity))
+    if not collected:
+        raise RuntimeError("basic-pitch 没识别出音符")
+    write_notes_midi(sorted(collected, key=lambda item: item[1]), out_midi)
+    return mido.MidiFile(out_midi)
+
+
 def transcribe_midi(midi_wav, model, threads, device):
     """调 mt3-infer 把一段音频转成 MIDI（它要的是 numpy 数组，不是路径）。"""
     import librosa
@@ -768,6 +818,8 @@ def main():
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--quality", default="standard")
     parser.add_argument("--vocal", default="on")
+    parser.add_argument("--no-basic-pitch", action="store_true",
+                        help="声部转写不用 basic-pitch，全部走 MT3")
     parser.add_argument("--mode", default="stems", help="stems=逐声部扒谱，mix=整段一次扒")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--device", default="auto")
@@ -776,6 +828,9 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     started = time.time()
+    use_basic_pitch = (not args.no_basic_pitch) and basic_pitch_available()
+    if use_basic_pitch:
+        log("声部转写用 basic-pitch（单乐器更准），整段仍用 MT3")
     threads = args.threads if args.threads > 0 else max(1, (os.cpu_count() or 4) // 2)
     device = "cpu"
     if args.device in ("auto", "cuda"):
@@ -875,11 +930,23 @@ def main():
         progress(base, f"扒谱：{STEM_LABEL.get(name, name)}（{index + 1}/{len(sources)}）")
         stem_started = time.time()
         try:
-            # 注意：不要切成 30 秒窗口分次调用 —— 这个模型每次调用都有固定的自回归解码开销，
-            # 切三段实测要 10 分钟，整段反而只要 1~2 分钟。整段是最快的用法。
-            midi = transcribe_with_heartbeat(path, args.model, threads, device,
-                                             base, int(55 * 1.0 / total) + 8,
-                                             STEM_LABEL.get(name, name), started, per_stem)
+            # 单乐器优先 basic-pitch：它本来就是"一次只认一个乐器"的模型，比 MT3 准，
+            # 而且 12 秒的音频只要 1 秒；失败或没装就退回 MT3。
+            midi = None
+            # 鼓是打击乐，basic-pitch 是音高模型，对鼓没用，交给 MT3
+            if use_basic_pitch and name != "drums":
+                try:
+                    temp_out = os.path.join(args.out, "midi", f"{name}.basicpitch.mid")
+                    os.makedirs(os.path.dirname(temp_out), exist_ok=True)
+                    midi = transcribe_basic_pitch(
+                        path, temp_out, STEM_LABEL.get(name, name), base, 8, started)
+                except Exception as bp_error:
+                    log(f"{name} basic-pitch 失败，退回 MT3：{repr(bp_error)}")
+                    midi = None
+            if midi is None:
+                midi = transcribe_with_heartbeat(path, args.model, threads, device,
+                                                 base, int(55 * 1.0 / total) + 8,
+                                                 STEM_LABEL.get(name, name), started, per_stem)
             # 用这一段的实测倍率校正后面的估算
             used = time.time() - stem_started
             if used > 5:
