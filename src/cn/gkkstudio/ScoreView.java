@@ -103,6 +103,8 @@ final class ScoreView extends JPanel implements BoardView {
         // 整个板块都能接拖放（之前只有别的板块能拖，扒谱板块拖进来没反应）
         this.setTransferHandler(new DropHandler());
         fillQualities();
+        // 单轨（不分声部）时默认抽主旋律：整段扒出来的多声部很难听出歌，抽一条线更容易认
+        this.melodyBox.setSelected(this.stemsBox.getSelectedIndex() == 0);
     }
 
     // ------------------------------------------------------------------ 接口

@@ -25,6 +25,10 @@ final class Melody {
     private static final int CELLO = 42;
     private static final int FLUTE = 73;
 
+    /** 旋律通常在 G3~C7 之间（55~96），超出这个范围的高音更可能是装饰音或泛音。 */
+    private static final int MELODY_LOW = 55;
+    private static final int MELODY_HIGH = 96;
+
     private Melody() {
     }
 
@@ -65,8 +69,19 @@ final class Melody {
                 }
                 windowEnd = note.start() + window;
                 windowBest = candidates.indexOf(note);
-            } else if (windowBest >= 0 && note.pitch() > candidates.get(windowBest).pitch()) {
-                windowBest = candidates.indexOf(note);
+            } else if (windowBest >= 0) {
+                Score.Note best = candidates.get(windowBest);
+                boolean noteInRange = note.pitch() >= MELODY_LOW && note.pitch() <= MELODY_HIGH;
+                boolean bestInRange = best.pitch() >= MELODY_LOW && best.pitch() <= MELODY_HIGH;
+                boolean better;
+                if (noteInRange != bestInRange) {
+                    better = noteInRange;
+                } else {
+                    better = note.pitch() > best.pitch();
+                }
+                if (better) {
+                    windowBest = candidates.indexOf(note);
+                }
             }
         }
         if (windowBest >= 0) {
@@ -103,6 +118,25 @@ final class Melody {
                 melody = filtered;
             }
         }
+        if (melody.isEmpty()) {
+            return score;
+        }
+        // 合并"同一个音被切成几段"的情况，避免谱面上一堆碎音
+        List<Score.Note> mergedNotes = new ArrayList<>();
+        for (Score.Note note : melody) {
+            Score.Note previous = mergedNotes.isEmpty() ? null : mergedNotes.get(mergedNotes.size() - 1);
+            if (previous != null && previous.pitch() == note.pitch()
+                    && note.start() <= previous.start() + previous.duration() + tolerance * 2) {
+                long end = Math.max(previous.start() + previous.duration(),
+                        note.start() + note.duration());
+                mergedNotes.set(mergedNotes.size() - 1,
+                        new Score.Note(previous.pitch(), previous.start(), end - previous.start(),
+                                Math.max(previous.velocity(), note.velocity())));
+            } else {
+                mergedNotes.add(note);
+            }
+        }
+        melody = mergedNotes;
         if (melody.isEmpty()) {
             return score;
         }
