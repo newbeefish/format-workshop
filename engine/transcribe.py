@@ -726,7 +726,7 @@ def basic_pitch_available():
         return False
 
 
-def transcribe_basic_pitch(wav, out_midi, label, base, span, started):
+def transcribe_basic_pitch(wav, out_midi, label, base, span, started, program=0):
     """用 basic-pitch 转一段单乐器音频，写成分声部 MIDI。"""
     import librosa
     import mido
@@ -745,9 +745,9 @@ def transcribe_basic_pitch(wav, out_midi, label, base, span, started):
     try:
         _model_output, _midi, note_events = predict(
             temp_path,
-            onset_threshold=0.5,
-            frame_threshold=0.3,
-            minimum_note_length=80,
+            onset_threshold=0.45,
+            frame_threshold=0.25,
+            minimum_note_length=50,
             minimum_frequency=40,
             maximum_frequency=2000,
         )
@@ -762,7 +762,8 @@ def transcribe_basic_pitch(wav, out_midi, label, base, span, started):
         collected.append((int(pitch), float(start), float(max(end, start + 0.05)), velocity))
     if not collected:
         raise RuntimeError("basic-pitch 没识别出音符")
-    write_notes_midi(sorted(collected, key=lambda item: item[1]), out_midi)
+    write_notes_midi(sorted(collected, key=lambda item: item[1]), out_midi,
+                     program=max(0, min(127, int(program))))
     return mido.MidiFile(out_midi)
 
 
@@ -807,7 +808,7 @@ def quantize_seconds(value, grid):
     return round(value / grid) * grid
 
 
-def write_part_midi(midi, path, bpm=None, subdivision=4):
+def write_part_midi(midi, path, bpm=None, subdivision=4, program=None):
     """统一重写成 120 BPM / 480 PPQ 的 MIDI：把秒换算成 tick，
     这样 Java 端读出来的时长、小节才对得上（引擎原生 MIDI 的 PPQ 是它自己的）。
 
@@ -840,8 +841,12 @@ def write_part_midi(midi, path, bpm=None, subdivision=4):
         track.append(mido.MetaMessage("track_name", name=f"track {index + 1}", time=0))
         track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
         channel = 9 if instrument.is_drum else (index % 15)
+        # program 给了就按声部强制音色（basic-pitch 出来的都是钢琴，必须覆盖）
+        chosen = instrument.program if program is None else program
+        if instrument.is_drum:
+            chosen = 0
         track.append(mido.Message("program_change", channel=channel,
-                                  program=max(0, min(127, instrument.program)), time=0))
+                                  program=max(0, min(127, chosen)), time=0))
         events = []
         for note in instrument.notes:
             start = snap(note.start)
@@ -1018,12 +1023,14 @@ def main():
             # 而且 12 秒的音频只要 1 秒；失败或没装就退回 MT3。
             midi = None
             # 鼓是打击乐，basic-pitch 是音高模型，对鼓没用，交给 MT3
+            stem_program = max(0, min(127, STEM_PROGRAM.get(name, 1) - 1))
             if use_basic_pitch and name != "drums":
                 try:
                     temp_out = os.path.join(args.out, "midi", f"{name}.basicpitch.mid")
                     os.makedirs(os.path.dirname(temp_out), exist_ok=True)
                     midi = transcribe_basic_pitch(
-                        path, temp_out, STEM_LABEL.get(name, name), base, 8, started)
+                        path, temp_out, STEM_LABEL.get(name, name), base, 8, started,
+                        program=stem_program)
                 except Exception as bp_error:
                     log(f"{name} basic-pitch 失败，退回 MT3：{repr(bp_error)}")
                     midi = None
@@ -1041,7 +1048,7 @@ def main():
             traceback.print_exc()
             continue
         midi_path = write_part_midi(midi, os.path.join(args.out, "midi", f"{name}.mid"),
-                                    bpm=detected_bpm)
+                                    bpm=detected_bpm, program=stem_program)
         parts = describe_midi_file(midi_path)
         manifest["tracks"].append({
             "source": name,

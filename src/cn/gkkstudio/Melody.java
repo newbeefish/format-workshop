@@ -14,9 +14,11 @@ import java.util.List;
 final class Melody {
 
     /** 太短的音直接丢（秒）。 */
-    private static final double MIN_LENGTH_SECONDS = 0.08;
+    private static final double MIN_LENGTH_SECONDS = 0.05;
     /** 允许的轻微重叠（秒）。 */
     private static final double TOLERANCE_SECONDS = 0.05;
+    /** 两个音之间小于这个间隙就当作连奏，把前一个音延过去（旋律听着不再"缺音"）。 */
+    private static final double FILL_GAP_SECONDS = 0.12;
     /** 同一个 60ms 窗口里只留最高的那个音（琶音/装饰音不当作旋律）。 */
     private static final double ONSET_WINDOW_SECONDS = 0.06;
 
@@ -139,6 +141,18 @@ final class Melody {
         melody = mergedNotes;
         if (melody.isEmpty()) {
             return score;
+        }
+        // 补缝：相邻两音间隙很小时，把前一个音延到下一个音开始，听感上不会"断"
+        long fillLimit = Math.max(1, Math.round(FILL_GAP_SECONDS / Math.max(secondsPerTick, 1e-9)));
+        for (int index = 0; index < melody.size() - 1; index++) {
+            Score.Note current = melody.get(index);
+            Score.Note next = melody.get(index + 1);
+            long currentEnd = current.start() + current.duration();
+            long gap = next.start() - currentEnd;
+            if (gap > 0 && gap <= fillLimit) {
+                melody.set(index, new Score.Note(current.pitch(), current.start(),
+                        next.start() - current.start(), current.velocity()));
+            }
         }
 
         Score result = new Score();
