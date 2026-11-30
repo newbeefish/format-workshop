@@ -20,7 +20,8 @@ final class StemEngine {
     enum Task {
         VOCALS("提取人声", "vocals"),
         INSTRUMENTAL("提取伴奏", "instrumental"),
-        BOTH("人声 + 伴奏", "both");
+        BOTH("人声 + 伴奏", "both"),
+        PICKED("单独导出乐器…", "picked");
 
         final String label;
         final String flag;
@@ -69,6 +70,13 @@ final class StemEngine {
     List<Path> run(Path source, Path output, Task task, String format,
                    BiConsumer<Integer, String> progress, java.util.function.Consumer<String> log,
                    java.util.concurrent.atomic.AtomicBoolean cancel) throws Exception {
+        return run(source, output, task, format, List.of(), progress, log, cancel);
+    }
+
+    /** 同上，但可以指定要导出的声部（多选）：vocals / drums / bass / guitar / piano / other / instrumental。 */
+    List<Path> run(Path source, Path output, Task task, String format, List<String> stems,
+                   BiConsumer<Integer, String> progress, java.util.function.Consumer<String> log,
+                   java.util.concurrent.atomic.AtomicBoolean cancel) throws Exception {
         if (!ready()) {
             throw new IllegalStateException("引擎缺少 separate.py 或 python，重装引擎文件即可");
         }
@@ -83,6 +91,10 @@ final class StemEngine {
                 "--format", format,
                 "--ffmpeg", this.ffmpeg.toString(),
                 "--manifest", manifest.toString()));
+        if (stems != null && !stems.isEmpty()) {
+            command.add("--stems");
+            command.add(String.join(",", stems));
+        }
 
         ProcessBuilder builder = new ProcessBuilder(command);
         builder.redirectErrorStream(true);

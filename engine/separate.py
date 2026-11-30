@@ -1,13 +1,17 @@
-"""独立的声乐分离工具：把一首歌拆成人声 / 伴奏（音频文件，不是 MIDI）。
+"""独立的声乐分离工具：把一首歌拆成人声 / 伴奏 / 单个乐器（音频文件，不是 MIDI）。
 
 用法：
-    python separate.py --input song.mp3 --out output --what vocals|instrumental|both
-                       --format wav|mp3|flac --ffmpeg ffmpeg.exe
+    python separate.py --input song.mp3 --out 输出目录 --ffmpeg ffmpeg.exe
+                       [--what vocals|instrumental|both]      # 人声 / 伴奏 / 两者
+                       [--stems vocals,drums,bass,...]        # 单独挑乐器（多选）
+                       [--model htdemucs|htdemucs_6s]         # 默认 htdemucs（4 声部，快）
+                       [--format wav|mp3|flac]
 
 输出：
-    <名字>_人声.<ext>      只有人声
-    <名字>_伴奏.<ext>      除了人声以外的全部乐器混在一起
-进度用 ##PROGRESS 百分比 说明 的格式打到 stdout，失败用 ##ERROR。
+    <名字>_人声.<ext>
+    <名字>_伴奏.<ext>       除人声外所有声部相加
+    <名字>_鼓.<ext> 等      单独乐器的
+进度用 ##PROGRESS 百分比 说明 打到 stdout，失败用 ##ERROR。
 """
 import argparse
 import json
@@ -17,16 +21,20 @@ import sys
 import time
 
 ENGINE_ROOT = os.path.dirname(os.path.abspath(__file__))
-# 权重就放在 engine/models/torch 下，不设这个 Demucs 会去用户目录找、然后联网下载
+# 权重就在 engine/models/torch 下，不设这个 Demucs 会去用户目录找、然后联网下载
 os.environ.setdefault("TORCH_HOME", os.path.join(ENGINE_ROOT, "models", "torch"))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("PYTHONWARNINGS", "ignore")
+
 STEM_LABEL = {
     "vocals": "人声", "instrumental": "伴奏", "drums": "鼓", "bass": "贝斯",
     "guitar": "吉他", "piano": "钢琴", "other": "其他",
 }
 VOCAL_STEM = "vocals"
-DEMUCS_CHECKPOINTS = ("5c90dfd2-34c22ccb.th", "955717e8-8726e21a.th")
+# htdemucs（4 声部）里没有吉他和钢琴，要这两个才升到 6s
+SIX_STEM_ONLY = ("guitar", "piano")
+DEMUCS_CHECKPOINTS = ("5c90dfd2-34c22ccb.th", "955717e8-8726e21a.th",
+                      "f7e0c4bc-ba3fe64a.th", "d12395a8-e57c48e6.th")
 
 
 def log(message):
@@ -89,6 +97,8 @@ def main():
     parser.add_argument("--input", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--what", default="both", help="vocals / instrumental / both")
+    parser.add_argument("--stems", default="", help="单独导出这些声部，逗号分隔（多选）")
+    parser.add_argument("--model", default="htdemucs", help="htdemucs（快）或 htdemucs_6s（全）")
     parser.add_argument("--format", default="wav", help="wav / mp3 / flac")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--device", default="cpu")
@@ -101,7 +111,13 @@ def main():
     fmt = str(args.format).lower().lstrip(".")
     if fmt not in ("wav", "mp3", "flac"):
         fmt = "wav"
+
+    picked = [item.strip().lower() for item in str(args.stems).split(",") if item.strip()]
     what = args.what if args.what in ("vocals", "instrumental", "both") else "both"
+    if picked:
+        what = "picked"
+    need_six = any(item in SIX_STEM_ONLY for item in picked)
+    model = "htdemucs_6s" if (need_six or args.model == "htdemucs_6s") else "htdemucs"
 
     os.makedirs(args.out, exist_ok=True)
     work = os.path.join(args.out, "_separation")
@@ -114,61 +130,70 @@ def main():
     if not os.path.isfile(wav):
         fail("这不是音频文件（或编码不认识），换一个音频再试")
 
-    progress(10, "加载分离模型（Demucs htdemucs_6s）…")
-    import torch
+    progress(10, "加载分离模型（Demucs %s）…" % model)
     from demucs.api import Separator
 
-    separator = Separator(model="htdemucs_6s", device=args.device, progress=False)
+    separator = Separator(model=model, device=args.device, progress=False)
 
-    progress(20, "分离人声和乐器…")
+    progress(20, "分离声部…")
     origin, stems = separator.separate_audio_file(wav)
 
     base = os.path.splitext(os.path.basename(args.input))[0]
     samplerate = separator.samplerate
     written = {}
-    total = 2 if what == "both" else 1
-    step = 0
 
-    if what in ("vocals", "both"):
-        vocals = stems.get(VOCAL_STEM)
-        if vocals is None:
-            fail("分离结果里没有人声轨")
-        target = os.path.join(args.out, base + "_人声." + fmt)
-        write_audio(target, vocals, samplerate, args.ffmpeg, fmt)
-        written["vocals"] = target
-        step += 1
-        progress(20 + 60 * step / total, "写出人声")
+    tasks = []
+    if what == "picked":
+        for name in picked:
+            if name == "instrumental":
+                backing = None
+                for stem_name, audio in stems.items():
+                    if stem_name == VOCAL_STEM:
+                        continue
+                    backing = audio.clone() if backing is None else backing + audio
+                tasks.append(("instrumental", backing))
+            elif name in stems:
+                tasks.append((name, stems[name]))
+            elif name in ("guitar", "piano"):
+                log("%s：这个模型没有分出该声部，跳过" % STEM_LABEL.get(name, name))
+    else:
+        if what in ("vocals", "both"):
+            tasks.append(("vocals", stems.get(VOCAL_STEM)))
+        if what in ("instrumental", "both"):
+            backing = None
+            for name, audio in stems.items():
+                if name == VOCAL_STEM:
+                    continue
+                backing = audio.clone() if backing is None else backing + audio
+            tasks.append(("instrumental", backing))
 
-    if what in ("instrumental", "both"):
-        # 伴奏 = 除人声以外的所有声部相加
-        backing = None
-        for name, audio in stems.items():
-            if name == VOCAL_STEM:
-                continue
-            backing = audio.clone() if backing is None else backing + audio
-        if backing is None:
-            fail("分离结果里没有乐器轨")
-        target = os.path.join(args.out, base + "_伴奏." + fmt)
-        write_audio(target, backing, samplerate, args.ffmpeg, fmt)
-        written["instrumental"] = target
-        step += 1
-        progress(20 + 60 * step / total, "写出伴奏")
+    total = max(1, len(tasks))
+    for index, (name, audio) in enumerate(tasks):
+        if audio is None:
+            continue
+        label = STEM_LABEL.get(name, name)
+        target = os.path.join(args.out, "%s_%s.%s" % (base, label, fmt))
+        write_audio(target, audio, samplerate, args.ffmpeg, fmt)
+        written[name] = target
+        progress(20 + 70 * (index + 1) / total, "写出" + label)
 
-    # 中间的大 wav 不再需要
-    for name in ("source.wav",):
-        try:
-            os.remove(os.path.join(work, name))
-        except OSError:
-            pass
+    try:
+        os.remove(os.path.join(work, "source.wav"))
+    except OSError:
+        pass
     try:
         os.rmdir(work)
     except OSError:
         pass
 
+    if not written:
+        fail("没有生成任何文件")
+
     manifest = {
         "input": os.path.abspath(args.input),
         "outputs": written,
         "format": fmt,
+        "model": model,
         "seconds": round(time.time() - started, 1),
     }
     if args.manifest:
