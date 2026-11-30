@@ -96,13 +96,9 @@ final class ConversionView extends JPanel {
     private JLabel codecLabel;
     private JComboBox<Object> sizeBox;
     private JComboBox<Object> qualityBox;
-    /** 音频板块的"处理方式"：转换格式 / 提取人声 / 提取伴奏 / 人声+伴奏。 */
-    private final JComboBox<Object> taskBox = new JComboBox<>(new Object[]{
-            "转换格式（普通）", StemEngine.Task.VOCALS, StemEngine.Task.INSTRUMENTAL, StemEngine.Task.BOTH,
-            StemEngine.Task.PICKED});
-    /** "单独导出乐器…"时候选中的声部。 */
-    private final java.util.Set<String> pickedStems = new java.util.LinkedHashSet<>(
-            java.util.List.of("drums", "bass", "other"));
+    /** 音频板块里"人声 / 伴奏"这几个伪格式：选到它们就走分离，不走 ffmpeg 转码。 */
+    private final java.util.Map<Targets.Target, StemEngine.Task> stemTargets
+            = new java.util.LinkedHashMap<>();
     private JLabel sizeLabel;
     private JLabel qualityLabel;
     private final JLabel hintLabel = new JLabel();
@@ -138,9 +134,21 @@ final class ConversionView extends JPanel {
         this.engine = new MediaEngine(tools, rootDirectory.resolve("logs"));
 
         Targets.init(tools.ffmpeg());
-        this.formatBox = new JComboBox<>(mode == Mode.VIDEO
-                ? VideoCatalog.containers().toArray(new Targets.Target[0])
-                : Targets.forMode(mode).toArray(new Targets.Target[0]));
+        java.util.List<Targets.Target> formatOptions = new java.util.ArrayList<>(
+                mode == Mode.VIDEO ? VideoCatalog.containers() : Targets.forMode(mode));
+        if (mode == Mode.AUDIO) {
+            // 悄悄放在最前面：输出格式里直接能选人声 / 伴奏，默认无损 WAV
+            Targets.Target vocals = new Targets.Target("wav", "人声（无损 WAV）");
+            Targets.Target instrumental = new Targets.Target("wav", "伴奏（无损 WAV）");
+            Targets.Target both = new Targets.Target("wav", "人声 + 伴奏（无损 WAV）");
+            this.stemTargets.put(vocals, StemEngine.Task.VOCALS);
+            this.stemTargets.put(instrumental, StemEngine.Task.INSTRUMENTAL);
+            this.stemTargets.put(both, StemEngine.Task.BOTH);
+            formatOptions.add(0, both);
+            formatOptions.add(0, instrumental);
+            formatOptions.add(0, vocals);
+        }
+        this.formatBox = new JComboBox<>(formatOptions.toArray(new Targets.Target[0]));
         Object[] sizes = mode.sizeOptions();
         this.sizeBox = new JComboBox<>(sizes == null ? new Object[]{"—"} : sizes);
         this.qualityBox = new JComboBox<>(mode.qualityOptions());
@@ -316,18 +324,6 @@ final class ConversionView extends JPanel {
         body.add(title);
         body.add(Box.createVerticalStrut(12));
 
-        if (this.mode == Mode.AUDIO) {
-            JLabel taskLabel = UiKit.inspectorLabel("处理方式");
-            taskLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-            body.add(taskLabel);
-            body.add(Box.createVerticalStrut(6));
-            this.taskBox.setMaximumSize(new Dimension(Integer.MAX_VALUE, 34));
-            this.taskBox.setPreferredSize(new Dimension(244, 32));
-            this.taskBox.setAlignmentX(Component.LEFT_ALIGNMENT);
-            this.taskBox.setToolTipText("提取人声 / 伴奏会走 Demucs 分离，输出音频文件，几秒到一分钟");
-            body.add(this.taskBox);
-            body.add(Box.createVerticalStrut(9));
-        }
 
         body.add(UiKit.inspectorLabel(this.mode.formatLabel()));
         body.add(Box.createVerticalStrut(7));
@@ -601,9 +597,13 @@ final class ConversionView extends JPanel {
         if (this.running) {
             return;
         }
-        if (this.mode == Mode.AUDIO && this.taskBox.getSelectedIndex() > 0) {
-            this.startStemTask();
-            return;
+        if (this.mode == Mode.AUDIO) {
+            StemEngine.Task stemTask = this.stemTargets.get(
+                    (Targets.Target) this.formatBox.getSelectedItem());
+            if (stemTask != null) {
+                this.startStemTask(stemTask);
+                return;
+            }
         }
         if (this.items.isEmpty()) {
             JOptionPane.showMessageDialog(this, "请先添加需要转换的文件。", "还没有文件", JOptionPane.WARNING_MESSAGE);
@@ -630,15 +630,10 @@ final class ConversionView extends JPanel {
     }
 
     /** 提取人声 / 伴奏：走引擎的 Demucs 分离，输出音频文件。 */
-    private void startStemTask() {
+    private void startStemTask(StemEngine.Task task) {
         if (this.items.isEmpty()) {
             JOptionPane.showMessageDialog(this, "请先添加需要处理的音频。", "还没有文件",
                     JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        Object selected = this.taskBox.getSelectedItem();
-        StemEngine.Task task = selected instanceof StemEngine.Task value ? value : StemEngine.Task.BOTH;
-        if (task == StemEngine.Task.PICKED && !this.askStems()) {
             return;
         }
         Path output = this.resolveOutputDirectory();
@@ -647,7 +642,7 @@ final class ConversionView extends JPanel {
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
-        String format = this.stemFormat();
+        String format = "wav";
         StemEngine stemEngine = new StemEngine(this.engine.engineDirectory(), this.engine.ffmpegPath());
         if (!stemEngine.ready()) {
             JOptionPane.showMessageDialog(this, "引擎缺少分离组件（separate.py），重装引擎文件即可。",
@@ -675,7 +670,6 @@ final class ConversionView extends JPanel {
                 });
                 try {
                     List<Path> outputs = stemEngine.run(item.source, output, task, format,
-                            task == StemEngine.Task.PICKED ? List.copyOf(this.pickedStems) : List.of(),
                             (percent, message) -> SwingUtilities.invokeLater(() -> {
                                 item.progress = percent;
                                 item.detail = message.isBlank() ? "分离中" : message;
@@ -725,57 +719,6 @@ final class ConversionView extends JPanel {
         worker.start();
     }
 
-    /** 多选要导出的乐器；取消返回 false。 */
-    private boolean askStems() {
-        String[][] options = {
-                {"vocals", "人声"}, {"drums", "鼓"}, {"bass", "贝斯"},
-                {"guitar", "吉他（需要 6 声部模型，稍慢）"}, {"piano", "钢琴（需要 6 声部模型，稍慢）"},
-                {"other", "其他"}, {"instrumental", "伴奏（所有人声以外的乐器混一起）"}
-        };
-        JPanel panel = new JPanel();
-        panel.setOpaque(false);
-        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
-        panel.add(new JLabel("要导出哪些？（可多选）"));
-        panel.add(Box.createVerticalStrut(6));
-        java.util.List<JCheckBox> boxes = new java.util.ArrayList<>();
-        for (String[] option : options) {
-            JCheckBox box = new JCheckBox(option[1], this.pickedStems.contains(option[0]));
-            box.setOpaque(false);
-            panel.add(box);
-            boxes.add(box);
-            box.putClientProperty("stem", option[0]);
-        }
-        int choice = JOptionPane.showConfirmDialog(this, panel, "单独导出乐器",
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
-        if (choice != JOptionPane.OK_OPTION) {
-            return false;
-        }
-        this.pickedStems.clear();
-        for (JCheckBox box : boxes) {
-            if (box.isSelected()) {
-                this.pickedStems.add((String) box.getClientProperty("stem"));
-            }
-        }
-        if (this.pickedStems.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "一个都没选，那就先选一个吧。", "没有选中",
-                    JOptionPane.WARNING_MESSAGE);
-            return false;
-        }
-        return true;
-    }
-
-    /** 分离输出用什么格式：跟着"格式"下拉走，只认 wav / mp3 / flac。 */
-    private String stemFormat() {
-        Object target = this.formatBox.getSelectedItem();
-        if (target instanceof Targets.Target value) {
-            String extension = value.extension();
-            if ("mp3".equals(extension) || "flac".equals(extension) || "wav".equals(extension)) {
-                return extension;
-            }
-        }
-        return "wav";
-    }
-
     private void setControlsRunning(boolean busy) {
         this.startButton.setEnabled(!busy);
         this.cancelButton.setVisible(busy);
@@ -788,7 +731,6 @@ final class ConversionView extends JPanel {
         this.qualityBox.setEnabled(!busy && this.qualityEnabled());
         this.codecBox.setEnabled(!busy && this.codecBox.getItemCount() > 1);
         this.concurrencySpinner.setEnabled(!busy);
-        this.taskBox.setEnabled(!busy);
         this.sourceDirectory.setEnabled(!busy);
         this.outputField.setEnabled(!busy && !this.sourceDirectory.isSelected());
         this.browseButton.setEnabled(!busy && !this.sourceDirectory.isSelected());

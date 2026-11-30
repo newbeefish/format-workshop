@@ -59,6 +59,10 @@ final class ScoreView extends JPanel implements BoardView {
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
     private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
     private final JCheckBox vocalAudioBox = new JCheckBox("导出纯净人声（WAV）", false);
+    private final JCheckBox stemPickBox = new JCheckBox("单独导出乐器…", false);
+    /** "单独导出乐器…"时候选中的声部。 */
+    private final java.util.Set<String> pickedStems = new java.util.LinkedHashSet<>(
+            java.util.List.of("drums", "bass", "other"));
     private final JCheckBox melodyBox = new JCheckBox("只要主旋律（单声部，适合认歌）", false);
     private final JCheckBox advancedBox = new JCheckBox("高级：跑完自己挑轨道（可试听 + 看频谱）", false);
     private final JCheckBox midBox = new JCheckBox("MIDI", true);
@@ -377,6 +381,10 @@ final class ScoreView extends JPanel implements BoardView {
         this.advancedBox.setText("高级选轨");
         this.advancedBox.setToolTipText("跑完弹窗自己挑轨道，可试听、看频谱");
         this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(11.0f));
+        this.stemPickBox.setOpaque(false);
+        this.stemPickBox.setToolTipText("跑完把选中的乐器各导出一个无损 WAV");
+        this.stemPickBox.setFont(this.stemPickBox.getFont().deriveFont(11.0f));
+        options.add(this.stemPickBox);
         options.add(this.vocalBox);
         options.add(this.vocalAudioBox);
         options.add(this.melodyBox);
@@ -650,6 +658,40 @@ final class ScoreView extends JPanel implements BoardView {
         }
     }
 
+    /** 多选要导出的乐器；取消返回 false。 */
+    private boolean askStems() {
+        String[][] options = {
+                {"vocals", "人声"}, {"drums", "鼓"}, {"bass", "贝斯"},
+                {"guitar", "吉他（需要 6 声部模型，稍慢）"}, {"piano", "钢琴（需要 6 声部模型，稍慢）"},
+                {"other", "其他"}, {"instrumental", "伴奏（人声以外的乐器混一起）"}
+        };
+        JPanel panel = new JPanel();
+        panel.setOpaque(false);
+        panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
+        panel.add(new JLabel("要导出哪些乐器？（可多选）"));
+        panel.add(javax.swing.Box.createVerticalStrut(6));
+        java.util.List<JCheckBox> boxes = new java.util.ArrayList<>();
+        for (String[] option : options) {
+            JCheckBox box = new JCheckBox(option[1], this.pickedStems.contains(option[0]));
+            box.setOpaque(false);
+            box.putClientProperty("stem", option[0]);
+            panel.add(box);
+            boxes.add(box);
+        }
+        int choice = javax.swing.JOptionPane.showConfirmDialog(this, panel, "单独导出乐器",
+                javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE);
+        if (choice != javax.swing.JOptionPane.OK_OPTION) {
+            return false;
+        }
+        this.pickedStems.clear();
+        for (JCheckBox box : boxes) {
+            if (box.isSelected()) {
+                this.pickedStems.add((String) box.getClientProperty("stem"));
+            }
+        }
+        return !this.pickedStems.isEmpty();
+    }
+
     private Path engineDirectory() {
         Path ffmpeg = this.tools.ffmpeg();
         if (ffmpeg != null && ffmpeg.getParent() != null) {
@@ -868,6 +910,20 @@ final class ScoreView extends JPanel implements BoardView {
                         });
                 engine.logLines().forEach(this::appendLog);
                 // 勾了就单独导出一份纯净人声（Demucs 分离出来的 vocals 轨）
+                if (this.stemPickBox.isSelected() && this.askStems()) {
+                    StemEngine stemEngine = new StemEngine(engineDirectory(), this.tools.ffmpeg());
+                    if (stemEngine.ready()) {
+                        List<Path> stemFiles = stemEngine.run(source, output, StemEngine.Task.PICKED, "wav",
+                                List.copyOf(this.pickedStems),
+                                (percent, message) -> this.appendLog("乐器 " + percent + "% " + message),
+                                this::appendLog, null);
+                        for (Path stemFile : stemFiles) {
+                            this.appendLog("已导出：" + stemFile.getFileName());
+                        }
+                    } else {
+                        this.appendLog("引擎缺少 separated.py，跳过单轨导出");
+                    }
+                }
                 if (this.vocalAudioBox.isSelected()) {
                     Path vocals = result.stems() == null ? null : result.stems().get("vocals");
                     if (vocals != null && Files.isRegularFile(vocals)) {
