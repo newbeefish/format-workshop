@@ -1031,7 +1031,8 @@ def _drum_track(wav, bpm):
     return events
 
 
-def write_arrangement(path, melody_notes, bass_notes, chords, drums, bpm):
+def write_arrangement(path, melody_notes, bass_notes, chords, drums, bpm,
+                      guitar=None, piano=None):
     """四条轨写成一个 type-1 MIDI（旋律 / 贝斯 / 和弦 / 鼓）。"""
     import mido
 
@@ -1086,6 +1087,16 @@ def write_arrangement(path, melody_notes, bass_notes, chords, drums, bpm):
     chord_track = new_track("Chords", 0, 2)
     fill(chord_track, chord_notes, 2)
     midi.tracks.append(chord_track)
+
+    # 吉他 / 钢琴（可选）
+    if guitar:
+        guitar_track = new_track("Guitar", 25, 3)
+        fill(guitar_track, guitar, 3)
+        midi.tracks.append(guitar_track)
+    if piano:
+        piano_track = new_track("Piano", 0, 4)
+        fill(piano_track, piano, 4)
+        midi.tracks.append(piano_track)
 
     # 鼓
     drum_notes = [(pitch, moment, moment + 0.09, 100) for pitch, moment in drums]
@@ -1347,6 +1358,8 @@ def main():
     parser.add_argument("--vocal", default="on")
     parser.add_argument("--instrumental-audio", action="store_true",
                         help="顺便写一份 instrumental.wav（除人声外的乐器混音），做纯音乐用")
+    parser.add_argument("--melody-simple", action="store_true",
+                        help="只要一条单轨旋律（默认给完整编曲骨架）")
     parser.add_argument("--arrangement", action="store_true",
                         help="额外生成多轨编曲骨架（旋律+贝斯+和弦+鼓）")
     parser.add_argument("--melody-clean", default="1",
@@ -1521,8 +1534,8 @@ def main():
                 os.remove(leftover)
             except OSError:
                 pass
-        # 只有显式要求时才补多轨骨架（默认只给一条干净的旋律线）
-        if not args.arrangement:
+        # 默认给完整编曲骨架；只有显式 --melody-simple 才退回单轨旋律
+        if args.melody_simple:
             manifest["tracks"].append({
                 "source": "melody",
                 "label": "主旋律",
@@ -1548,6 +1561,28 @@ def main():
             drums = _drum_track(drums_source if (drums_source and os.path.isfile(drums_source)) else wav,
                                 detected_bpm)
             chords = _chord_track(wav, detected_bpm)
+
+            # 六声部分离时，吉他和钢琴各补一条轨（用 basic-pitch 抓复音）
+            guitar_notes = []
+            piano_notes = []
+            for stem_name, target_list in (("guitar", guitar_notes), ("piano", piano_notes)):
+                stem_file = stem_paths.get(stem_name) if stem_paths else None
+                if not stem_file or not os.path.isfile(stem_file):
+                    continue
+                try:
+                    temp_midi = os.path.join(args.out, "midi", f"{stem_name}_bp.mid")
+                    transcribe_basic_pitch(stem_file, temp_midi, stem_name, 55, 4, started,
+                                           program=25 if stem_name == "guitar" else 0)
+                    import pretty_midi
+
+                    parsed_stem = pretty_midi.PrettyMIDI(temp_midi)
+                    for instrument in parsed_stem.instruments:
+                        for note in instrument.notes:
+                            target_list.append((note.pitch, float(note.start),
+                                                float(note.end), int(note.velocity)))
+                    log(f"{stem_name}：basic-pitch 抓到 {len(target_list)} 个音")
+                except Exception as stem_error:
+                    log(f"{stem_name} 转写失败：{stem_error!r}")
             arrangement_path = os.path.join(args.out, "midi", "arrangement.mid")
             melody_notes = []
             for part in describe_midi_file(melody_path):
@@ -1561,7 +1596,8 @@ def main():
                     melody_notes.append((note.pitch, float(note.start), float(note.end),
                                          int(note.velocity)))
             counts = write_arrangement(arrangement_path, melody_notes, bass_notes,
-                                       chords, drums, detected_bpm)
+                                       chords, drums, detected_bpm,
+                                       guitar=guitar_notes, piano=piano_notes)
             manifest["tracks"].append({
                 "source": "melody",
                 "label": "编曲骨架（旋律+贝斯+和弦+鼓）",
