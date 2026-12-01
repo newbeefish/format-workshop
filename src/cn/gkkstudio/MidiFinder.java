@@ -108,6 +108,43 @@ final class MidiFinder {
         return null;
     }
 
+    /** 按用户输入的关键词直接搜（歌名 / 作者都行）。 */
+    static List<Hit> searchQuery(Path ffmpeg, String query, Consumer<String> log) {
+        List<Hit> collected = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        String cleaned = query == null ? "" : query.trim();
+        if (cleaned.isEmpty()) {
+            return collected;
+        }
+        log.accept("搜索：「" + cleaned + "」");
+        for (Hit hit : searchPage(cleaned, cleaned, "")) {
+            if (seen.add(hit.slug())) {
+                collected.add(hit);
+            }
+        }
+        collected.sort((left, right) -> Integer.compare(right.score(), left.score()));
+        return collected.size() > 20 ? new ArrayList<>(collected.subList(0, 20)) : collected;
+    }
+
+    /** 从音频文件里猜一个搜索词（作者 + 标题）。 */
+    static String queryFromFile(Path ffmpeg, Path audio) {
+        String artist = "";
+        String title = "";
+        for (String[] pair : tags(ffmpeg, audio)) {
+            String key = pair[0].toLowerCase(Locale.ROOT);
+            if ((key.contains("artist") || key.contains("performer")) && artist.isBlank()) {
+                artist = pair[1];
+            } else if (key.contains("title")) {
+                title = pair[1];
+            }
+        }
+        if (title.isBlank()) {
+            title = stem(audio.getFileName().toString());
+        }
+        String combined = (artist.isBlank() ? "" : artist + " ") + title;
+        return combined.trim();
+    }
+
     /** 读 ffmpeg 打印的 metadata。 */
     private static List<String[]> tags(Path ffmpeg, Path audio) {
         List<String[]> tags = new ArrayList<>();
