@@ -1125,9 +1125,11 @@ final class ScoreView extends JPanel implements BoardView {
                 // 引擎已经给了完整编曲骨架：直接复制那个 MIDI，别重写（重写会破坏轨道名编码和音色）
                 Path arrangement = null;
                 for (ScoreEngine.Track track : result.tracks()) {
-                    if (track.midi() != null
-                            && track.midi().getFileName().toString().equals("arrangement.mid")
-                            && Files.isRegularFile(track.midi())) {
+                    if (track.midi() == null || !Files.isRegularFile(track.midi())) {
+                        continue;
+                    }
+                    String fileName = track.midi().getFileName().toString();
+                    if (fileName.equals("arrangement.mid") || fileName.equals("melody.mid")) {
                         arrangement = track.midi();
                         break;
                     }
@@ -1137,7 +1139,7 @@ final class ScoreView extends JPanel implements BoardView {
                     Files.createDirectories(output);
                     Files.copy(arrangement, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     this.appendLog("完成：已导出 " + target.getFileName()
-                            + "（旋律 + 贝斯 + 和弦 + 鼓）");
+                            + "（内容见 DAW 里的轨道）");
                     if (this.previewBox.isSelected()) {
                         try {
                             double total = Math.max(1.0, result.seconds() > 0

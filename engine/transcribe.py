@@ -1347,6 +1347,8 @@ def main():
     parser.add_argument("--vocal", default="on")
     parser.add_argument("--instrumental-audio", action="store_true",
                         help="顺便写一份 instrumental.wav（除人声外的乐器混音），做纯音乐用")
+    parser.add_argument("--arrangement", action="store_true",
+                        help="额外生成多轨编曲骨架（旋律+贝斯+和弦+鼓）")
     parser.add_argument("--melody-clean", default="1",
                         help="去噪档位：0 保留最多 / 1 平衡 / 2 更干净")
     parser.add_argument("--melody-only", action="store_true",
@@ -1519,7 +1521,23 @@ def main():
                 os.remove(leftover)
             except OSError:
                 pass
-        # 在旋律之外再补三条：贝斯 / 和弦 / 鼓，这样才"一耳朵听出是哪首歌"
+        # 只有显式要求时才补多轨骨架（默认只给一条干净的旋律线）
+        if not args.arrangement:
+            manifest["tracks"].append({
+                "source": "melody",
+                "label": "主旋律",
+                "program": 73,
+                "midi": melody_path,
+                "parts": describe_midi_file(melody_path),
+            })
+            log(f"主旋律：来自{label}，{count} 个音（单轨）")
+            manifest["seconds"] = round(time.time() - started, 1)
+            manifest_path = args.manifest or os.path.join(args.out, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle, ensure_ascii=False, indent=2)
+            progress(100, "完成")
+            return 0
+
         try:
             progress(75, "补贝斯、和弦、鼓…")
             bass_notes = []
