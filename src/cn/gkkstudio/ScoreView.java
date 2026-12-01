@@ -1122,6 +1122,43 @@ final class ScoreView extends JPanel implements BoardView {
                     }
                 }
                 String baseName = safeName(source);
+                // 引擎已经给了完整编曲骨架：直接复制那个 MIDI，别重写（重写会破坏轨道名编码和音色）
+                Path arrangement = null;
+                for (ScoreEngine.Track track : result.tracks()) {
+                    if (track.midi() != null
+                            && track.midi().getFileName().toString().equals("arrangement.mid")
+                            && Files.isRegularFile(track.midi())) {
+                        arrangement = track.midi();
+                        break;
+                    }
+                }
+                if (arrangement != null) {
+                    Path target = output.resolve(baseName + ".mid");
+                    Files.createDirectories(output);
+                    Files.copy(arrangement, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    this.appendLog("完成：已导出 " + target.getFileName()
+                            + "（旋律 + 贝斯 + 和弦 + 鼓）");
+                    if (this.previewBox.isSelected()) {
+                        try {
+                            double total = Math.max(1.0, result.seconds() > 0
+                                    ? result.seconds() : score.seconds());
+                            Path preview = output.resolve(baseName + "_试听.wav");
+                            MelodyAudio.renderToWav(score, total, MelodyAudio.Timbre.PIANO, preview);
+                            this.appendLog("试听：已导出 " + preview.getFileName());
+                        } catch (Exception previewError) {
+                            this.appendLog("试听导出失败：" + previewError.getMessage());
+                        }
+                    }
+                    if (!"1".equals(System.getenv("FW_KEEP_WORK"))) {
+                        this.deleteWork(workDir);
+                    }
+                    SwingUtilities.invokeLater(() -> {
+                        this.model.setValueAt("完成", row, 2);
+                        this.model.setValueAt("100%", row, 3);
+                    });
+                    done++;
+                    continue;
+                }
                 if (formats.isEmpty()) {
                     this.appendLog("没勾任何谱面格式，只导出了人声");
                     SwingUtilities.invokeLater(() -> {
