@@ -58,7 +58,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
     /** 先去网上找现成的 MIDI（人工编曲，比转写更像原曲）。 */
-    private final JCheckBox webBox = new JCheckBox("先找网上现成的 MIDI", false);
+    private final JCheckBox webBox = new JCheckBox("先找网上现成的 MIDI", true);
     /** 顺便导出一份试听 WAV（旋律用钢琴弹），方便直接听对不对。 */
     private final JCheckBox previewBox = new JCheckBox("顺便导出试听 WAV", true);
     /** 去噪强度：保留最多 / 平衡 / 更干净。 */

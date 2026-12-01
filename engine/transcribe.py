@@ -1031,6 +1031,75 @@ def _drum_track(wav, bpm):
     return events
 
 
+def clean_poly_track(notes, min_len=0.12, merge_gap=0.08, max_poly=4,
+                     low=28, high=100):
+    """给复音乐器（吉他/钢琴）降噪：去泛音、限声部数。
+
+    basic-pitch 在分离出来的吉他/钢琴轨上会把泛音、残响全抓进来，
+    一条轨能出八九千个音，听感就是"嗡嗡一片"。这里做四件事：
+      1) 丢掉短于 min_len 的音（泛音通常是瞬间的）
+      2) 同音高、间隔小于 merge_gap 的合并
+      3) 每个 30ms 窗口最多留 max_poly 个音（超出留力度最大的）
+      4) 超出 low~high 音域的音直接丢
+    """
+    if not notes:
+        return []
+
+    # 1) 音域过滤 + 时长过滤
+    kept = []
+    for pitch, start, end, velocity in notes:
+        if pitch < low or pitch > high:
+            continue
+        if end - start < min_len:
+            continue
+        kept.append((pitch, float(start), float(end), int(velocity)))
+    if not kept:
+        return []
+
+    # 2) 同音高合并
+    kept.sort(key=lambda item: (item[0], item[1]))
+    merged = []
+    for pitch, start, end, velocity in kept:
+        if merged and merged[-1][0] == pitch and start - merged[-1][2] < merge_gap:
+            previous = merged[-1]
+            merged[-1] = (previous[0], previous[1], max(previous[2], end),
+                          max(previous[3], velocity))
+        else:
+            merged.append((pitch, start, end, velocity))
+
+    # 3) 限声部：按 30ms 窗口，超过 max_poly 就留力度大的
+    merged.sort(key=lambda item: item[1])
+    window = 0.03
+    result = []
+    index = 0
+    while index < len(merged):
+        window_end = merged[index][1] + window
+        group = []
+        while index < len(merged) and merged[index][1] < window_end:
+            group.append(merged[index])
+            index += 1
+        if len(group) > max_poly:
+            group.sort(key=lambda item: item[3], reverse=True)
+            group = group[:max_poly]
+        result.extend(group)
+    # 4) 八度重复：同音级、相差 12 半音、间隔很近的，只留低八度那个
+    #    （basic-pitch 常把基频和泛音同时报出来，听起来像两条重叠的旋律）
+    result.sort(key=lambda item: item[1])
+    deduped = []
+    for pitch, start, end, velocity in result:
+        duplicate = False
+        for index in range(len(deduped) - 1, max(-1, len(deduped) - 8), -1):
+            other_pitch, other_start, _other_end, _other_velocity = deduped[index]
+            if abs(start - other_start) > 0.06:
+                break
+            if pitch % 12 == other_pitch % 12 and abs(pitch - other_pitch) == 12:
+                duplicate = True
+                break
+        if not duplicate:
+            deduped.append((pitch, start, end, velocity))
+    return deduped
+
+
 def write_arrangement(path, melody_notes, bass_notes, chords, drums, bpm,
                       guitar=None, piano=None):
     """四条轨写成一个 type-1 MIDI（旋律 / 贝斯 / 和弦 / 鼓）。"""
@@ -1580,7 +1649,12 @@ def main():
                         for note in instrument.notes:
                             target_list.append((note.pitch, float(note.start),
                                                 float(note.end), int(note.velocity)))
-                    log(f"{stem_name}：basic-pitch 抓到 {len(target_list)} 个音")
+                    raw_count = len(target_list)
+                    if stem_name == "guitar":
+                        target_list[:] = clean_poly_track(target_list, 0.12, 0.08, 4, 40, 90)
+                    else:
+                        target_list[:] = clean_poly_track(target_list, 0.12, 0.08, 4, 24, 100)
+                    log(f"{stem_name}：basic-pitch {raw_count} 个音 → 清洗后 {len(target_list)} 个音")
                 except Exception as stem_error:
                     log(f"{stem_name} 转写失败：{stem_error!r}")
             arrangement_path = os.path.join(args.out, "midi", "arrangement.mid")
