@@ -1137,22 +1137,10 @@ final class ScoreView extends JPanel implements BoardView {
                     ScoreExport.write(score, target, baseName);
                     exported++;
                 }
-                // 每轨单独一份，文件名带乐器
-                Path tracks = output.resolve(baseName + "_分轨");
-                Files.createDirectories(tracks);
-                for (Score.Part part : score.nonEmpty()) {
-                    Score one = new Score();
-                    one.resolution = score.resolution;
-                    one.bpm = score.bpm;
-                    one.parts.add(part);
-                    String name = ScoreEngine.trackFileName(part);
-                    for (String extension : formats) {
-                        ScoreExport.write(one, tracks.resolve(name + "." + extension), baseName + " · " + part.name);
-                    }
-                }
+                // 只出一个文件，不再另建 <歌名>_分轨 目录
                 double seconds = (System.currentTimeMillis() - started) / 1000.0;
-                this.appendLog(String.format("完成：%d 条轨、%d 个音，用时 %.0f 秒，导出 %d 个文件（外加每轨 %d 份）",
-                        score.nonEmpty().size(), score.noteCount(), seconds, exported, score.nonEmpty().size()));
+                this.appendLog(String.format("完成：%d 条轨、%d 个音，用时 %.0f 秒，导出 %d 个文件",
+                        score.nonEmpty().size(), score.noteCount(), seconds, exported));
                 if (this.previewBox.isSelected()) {
                     try {
                         double total = Math.max(1.0, result.seconds() > 0
