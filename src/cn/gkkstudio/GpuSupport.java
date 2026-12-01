@@ -1,6 +1,7 @@
 package cn.gkkstudio;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -236,4 +237,62 @@ final class GpuSupport {
         }
         return "未知错误";
     }
+
+    /** 硬件解码候选：老显卡基本都支持 H.264 硬解，这一项比硬编更救得了老机器。 */
+    private static final List<String> DECODERS = List.of("d3d11va", "dxva2", "cuda");
+    private static volatile String decodeAccel;
+    private static volatile boolean decodeProbed;
+
+    /** 探测硬件解码，只探一次；返回 null 表示没有。 */
+    static synchronized String decode(Path ffmpeg) {
+        if (decodeProbed) {
+            return decodeAccel;
+        }
+        decodeProbed = true;
+        if (ffmpeg == null || !Files.isRegularFile(ffmpeg)) {
+            return null;
+        }
+        Path sample = null;
+        try {
+            sample = Files.createTempFile("fw-dec-", ".mp4");
+            String created = testEncode(ffmpeg, "libx264");
+            if (created != null) {
+                return null;
+            }
+            List<String> command = new ArrayList<>();
+            command.add(ffmpeg.toString());
+            command.addAll(List.of("-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "testsrc=size=320x240:rate=15:duration=1", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", sample.toString()));
+            run(ffmpeg, command.subList(2, command.size()), 20);
+            for (String name : DECODERS) {
+                List<String> probe = new ArrayList<>();
+                probe.addAll(List.of("-hide_banner", "-loglevel", "error", "-hwaccel", name,
+                        "-i", sample.toString(), "-f", "null", "-"));
+                String[] result = run(ffmpeg, probe, 20);
+                if ("0".equals(result[0])) {
+                    decodeAccel = name;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+            decodeAccel = null;
+        } finally {
+            if (sample != null) {
+                try {
+                    Files.deleteIfExists(sample);
+                } catch (Exception ignored) {
+                    // 忽略
+                }
+            }
+        }
+        return decodeAccel;
+    }
+
+    /** 给人看的解码情况。 */
+    static String decodeLabel(Path ffmpeg) {
+        String accel = decode(ffmpeg);
+        return accel == null ? "软件解码" : "显卡解码（" + accel + "）";
+    }
+
 }

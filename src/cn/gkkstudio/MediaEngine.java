@@ -333,8 +333,15 @@ final class MediaEngine implements AutoCloseable {
             command.addAll(List.of("-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                     "-fflags", "+genpts", "-i", input.toString()));
         } else if (hardware) {
-            command.addAll(List.of("-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                    "-hwaccel", "auto", "-i", input.toString()));
+            // 用探测到的解码器；老卡没硬解就退回软件解码，别让整次转换失败
+            String accel = GpuSupport.decode(this.tools.ffmpeg());
+            if (accel == null) {
+                command.addAll(List.of("-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                        "-i", input.toString()));
+            } else {
+                command.addAll(List.of("-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                        "-hwaccel", accel, "-i", input.toString()));
+            }
         } else {
             command.addAll(List.of("-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                     "-i", input.toString()));
