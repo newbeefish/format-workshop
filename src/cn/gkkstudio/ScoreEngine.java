@@ -283,7 +283,13 @@ final class ScoreEngine {
         if (!melodyOnly) {
             return score;
         }
-        // 引擎用 pYIN 逐帧跟出来的"主旋律"最全，直接用，不再二次抽取
+        // 引擎已经给了"编曲骨架"（旋律+贝斯+和弦+鼓）：整套就是要的结果，别再抽旋律
+        for (Score.Part part : score.parts) {
+            if (part.name != null && part.name.contains("编曲骨架")) {
+                return score;
+            }
+        }
+        // 只给了"主旋律"：直接用那一条
         List<Score.Part> engineMelody = new ArrayList<>();
         for (Score.Part part : score.parts) {
             if (part.name != null && part.name.startsWith("主旋律")) {
