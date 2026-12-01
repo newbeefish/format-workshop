@@ -559,6 +559,9 @@ final class MiscView extends JPanel {
         }
         boolean needParam = action == MiscAction.QR_GENERATE
                 || action == MiscAction.MIDI_RETIMBRE;
+        // 参数框的标题按操作换：二维码内容 / 目标音色
+        this.paramLabel.setText(action == MiscAction.MIDI_RETIMBRE
+                ? "目标音色（如 73 / flute / 长笛）" : "参数（二维码内容）");
         this.paramLabel.setVisible(needParam);
         this.paramField.setVisible(needParam);
         this.imageFormatLabel.setVisible(action == MiscAction.PDF_TO_IMG);
