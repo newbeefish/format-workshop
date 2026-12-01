@@ -557,7 +557,8 @@ final class MiscView extends JPanel {
         if (action == null) {
             return;
         }
-        boolean needParam = action == MiscAction.QR_GENERATE;
+        boolean needParam = action == MiscAction.QR_GENERATE
+                || action == MiscAction.MIDI_RETIMBRE;
         this.paramLabel.setVisible(needParam);
         this.paramField.setVisible(needParam);
         this.imageFormatLabel.setVisible(action == MiscAction.PDF_TO_IMG);
@@ -780,6 +781,8 @@ final class MiscView extends JPanel {
         }
         this.running = true;
         this.setBusy(true);
+        this.engine.midiProgram = this.paramField.getText() == null
+                ? "0" : this.paramField.getText().trim();
         this.engine.run(this.items, action, output, (String) this.imageFormatBox.getSelectedItem(),
                 (Integer) this.concurrencySpinner.getValue(),
                 item -> SwingUtilities.invokeLater(this::refresh),

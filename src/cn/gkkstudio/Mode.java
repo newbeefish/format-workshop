@@ -8,7 +8,7 @@ enum Mode {
     IMAGE("图片转换", "换格式、改尺寸、压体积。", "添加你的图片", "拖入图片，或从电脑中选择", Formats.IMAGE),
     VIDEO("视频转换", "换封装、换编码、压缩体积。", "添加你的视频", "拖入视频，或从电脑中选择", Formats.VIDEO),
     AUDIO("音频转换", "换格式；KGG / KGM / NCM / QMC 自动解密。", "添加你的音乐", "拖入音频或视频，也可从电脑中选择", audioInputs()),
-    SCORE("扒谱", "音频转 MIDI · 分声部 · 多轨乐器谱。", "添加要扒谱的音频", "拖入音频，自动分离人声/鼓/贝斯/吉他/钢琴并转成谱", audioInputs());
+    SCORE("音乐转 MIDI", "一首歌 → 一个能听出来的 MIDI。拖进来就行。", "添加要转 MIDI 的歌曲", "拖入音频，自动跟出主旋律，导出一个 MIDI 文件", audioInputs());
 
     /** 音频板块还能直接吃视频（抽音轨）和加密音乐容器。 */
     private static Set<String> audioInputs() {

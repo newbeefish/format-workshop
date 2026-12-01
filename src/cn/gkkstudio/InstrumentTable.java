@@ -198,6 +198,31 @@ final class InstrumentTable {
         return new Info(program, "音色 " + (program + 1), "acoustic grand", 24, 108, "其他");
     }
 
+    /** 把"73"、"flute"、"长笛" 这类输入解析成 GM program（0~127）。 */
+    static int parseProgram(String text) {
+        if (text == null) {
+            return 0;
+        }
+        String value = text.trim();
+        if (value.isEmpty()) {
+            return 0;
+        }
+        try {
+            return Math.max(0, Math.min(127, Integer.parseInt(value)));
+        } catch (NumberFormatException ignored) {
+            // 不是数字，按名字找
+        }
+        String lower = value.toLowerCase();
+        for (Info info : TABLE) {
+            if (info.english().toLowerCase().contains(lower)
+                    || info.chinese().contains(value)
+                    || info.family().toLowerCase().contains(lower)) {
+                return info.program();
+            }
+        }
+        return 0;
+    }
+
     static String displayName(int program) {
         return of(program).chinese();
     }

@@ -96,6 +96,9 @@ final class ScoreEngine {
     private static final Pattern PROGRESS = Pattern.compile("##PROGRESS\\s+(\\d+)\\s+(.*)");
     private static final Pattern LOG = Pattern.compile("##LOG\\s+(.*)");
 
+    /** 认歌模式下的去噪档位：0 保留最多 / 1 平衡 / 2 更干净。 */
+    volatile String melodyClean = "0";
+
     private final Path engineDirectory;
     private final Path ffmpeg;
     private final List<String> log = new ArrayList<>();
@@ -142,6 +145,23 @@ final class ScoreEngine {
      */
     Result run(Path source, Path workDir, Quality quality, int stems, int threads, boolean keepVocal,
             Listener listener) throws Exception {
+        return run(source, workDir, quality, stems, threads, keepVocal, false, listener);
+    }
+
+    /** melody=true 时让引擎顺便用 pYIN 抽一条主旋律；pureMusic=true 时再写一份 instrumental.wav。 */
+    Result run(Path source, Path workDir, Quality quality, int stems, int threads, boolean keepVocal,
+            boolean melody, Listener listener) throws Exception {
+        return run(source, workDir, quality, stems, threads, keepVocal, melody, false, listener);
+    }
+
+    Result run(Path source, Path workDir, Quality quality, int stems, int threads, boolean keepVocal,
+            boolean melody, boolean pureMusic, Listener listener) throws Exception {
+        return run(source, workDir, quality, stems, threads, keepVocal, melody, pureMusic, false, listener);
+    }
+
+    /** songMode=true 时只分离人声、只跟一条主旋律（认歌模式，不需要 MT3）。 */
+    Result run(Path source, Path workDir, Quality quality, int stems, int threads, boolean keepVocal,
+            boolean melody, boolean pureMusic, boolean songMode, Listener listener) throws Exception {
         Path python = this.engineDirectory.resolve("python").resolve("python.exe");
         if (!Files.isRegularFile(python)) {
             python = this.engineDirectory.resolve("python.exe");
@@ -166,6 +186,17 @@ final class ScoreEngine {
         command.add(String.valueOf(Math.max(0, threads)));
         command.add("--vocal");
         command.add(keepVocal ? "on" : "off");
+        if (melody) {
+            command.add("--melody");
+        }
+        if (pureMusic) {
+            command.add("--instrumental-audio");
+        }
+        if (songMode) {
+            command.add("--melody-only");
+            command.add("--melody-clean");
+            command.add(this.melodyClean);
+        }
         command.add("--manifest");
         command.add(manifest.toAbsolutePath().toString());
         if (this.ffmpeg != null && Files.isRegularFile(this.ffmpeg)) {
@@ -242,7 +273,8 @@ final class ScoreEngine {
     record Track(String source, String label, int program, Path midi, int noteCount) {
     }
 
-    record Result(Map<String, Path> stems, List<Track> tracks, double seconds) {
+    record Result(Map<String, Path> stems, List<Track> tracks, double seconds,
+                  Path instrumental) {
 
         /** 把各声部 MIDI 合成一张谱；{@code mergeTo <= 0} 表示不合并。 */
         /** 带主旋律开关的版本：melodyOnly 时压成一条单声部旋律。 */
@@ -250,6 +282,20 @@ final class ScoreEngine {
         Score score = toScore(mergeTo, includeVocals);
         if (!melodyOnly) {
             return score;
+        }
+        // 引擎用 pYIN 逐帧跟出来的"主旋律"最全，直接用，不再二次抽取
+        List<Score.Part> engineMelody = new ArrayList<>();
+        for (Score.Part part : score.parts) {
+            if (part.name != null && part.name.startsWith("主旋律")) {
+                engineMelody.add(part);
+            }
+        }
+        if (!engineMelody.isEmpty()) {
+            Score only = new Score();
+            only.resolution = score.resolution;
+            only.bpm = score.bpm;
+            only.parts.addAll(engineMelody);
+            return only;
         }
         // 有人声轨就只从人声轨里抽旋律（人声通常就是主旋律），否则从整首里抽
         Score source = score;
@@ -337,7 +383,9 @@ final class ScoreEngine {
         Parser parser = new Parser(json, stems, tracks, holder);
         parser.parse();
         seconds = holder.value;
-        return new Result(stems, tracks, seconds);
+        Path instrumental = workDir.resolve("instrumental.wav");
+        return new Result(stems, tracks, seconds,
+                Files.isRegularFile(instrumental) ? instrumental : null);
     }
 
     private static final class SecondsHolder {

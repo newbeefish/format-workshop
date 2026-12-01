@@ -100,6 +100,9 @@ final class MiscEngine {
         this.logDirectory = logDirectory;
     }
 
+    /** "MIDI 换音色"用：目标音色（数字或名字）。 */
+    volatile String midiProgram = "0";
+
     void run(List<TransferItem> items, MiscAction action, Path outputDirectory, String imageFormat,
              int concurrency, Listener listener, Runnable onDone) {
         this.cancelled.set(false);
@@ -192,6 +195,7 @@ final class MiscEngine {
             case ARCHIVE_CONVERT -> convertArchive(item, outputDirectory, listener);
             case JAR_PACK -> packJar(item, outputDirectory);
             case JAR_UNPACK -> unpackJar(item, outputDirectory);
+            case MIDI_RETIMBRE -> retimbreMidi(item, outputDirectory, this.midiProgram);
             case ZPAQ_PACK -> zpaqPack(item, outputDirectory);
             case ZPAQ_UNPACK -> zpaqUnpack(item, outputDirectory);
             case ZPAQ_TEST_PASSWORD -> zpaqTestPassword(item, outputDirectory, listener);
@@ -725,6 +729,64 @@ final class MiscEngine {
         item.output = target;
     }
 
+
+    /** MIDI 换音色：把每个音轨的 program 改成指定乐器，鼓轨（通道 10）不动。 */
+    /** 去掉扩展名，输出文件名用。 */
+    private static String stripExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private void retimbreMidi(TransferItem item, Path outputDirectory, String parameter) {
+        int program = InstrumentTable.parseProgram(parameter);
+        String name = InstrumentTable.displayName(program);
+        try {
+            javax.sound.midi.Sequence sequence = javax.sound.midi.MidiSystem.getSequence(
+                    item.source.toFile());
+            java.util.Set<Integer> channels = new java.util.TreeSet<>();
+            for (javax.sound.midi.Track track : sequence.getTracks()) {
+                for (int index = 0; index < track.size(); index++) {
+                    javax.sound.midi.MidiEvent event = track.get(index);
+                    if (event.getMessage() instanceof javax.sound.midi.ShortMessage message
+                            && message.getCommand() == javax.sound.midi.ShortMessage.PROGRAM_CHANGE) {
+                        channels.add(message.getChannel());
+                    }
+                }
+            }
+            for (javax.sound.midi.Track track : sequence.getTracks()) {
+                java.util.List<javax.sound.midi.MidiEvent> old = new java.util.ArrayList<>();
+                for (int index = 0; index < track.size(); index++) {
+                    javax.sound.midi.MidiEvent event = track.get(index);
+                    if (event.getMessage() instanceof javax.sound.midi.ShortMessage message
+                            && message.getCommand() == javax.sound.midi.ShortMessage.PROGRAM_CHANGE) {
+                        old.add(event);
+                    }
+                }
+                for (javax.sound.midi.MidiEvent event : old) {
+                    track.remove(event);
+                }
+                for (int channel = 0; channel < 16; channel++) {
+                    if (channel == 9) {
+                        continue;
+                    }
+                    javax.sound.midi.ShortMessage message = new javax.sound.midi.ShortMessage(
+                            javax.sound.midi.ShortMessage.PROGRAM_CHANGE, channel,
+                            Math.max(0, Math.min(127, program)), 0);
+                    track.add(new javax.sound.midi.MidiEvent(message, 0));
+                }
+            }
+            Path target = outputDirectory.resolve(
+                    stripExtension(item.source.getFileName().toString()) + "_" + name + ".mid");
+            javax.sound.midi.MidiSystem.write(sequence, 1, target.toFile());
+            item.state = TransferItem.State.DONE;
+            item.progress = 100;
+            item.output = target;
+            item.detail = "换成 " + name;
+        } catch (Exception error) {
+            item.state = TransferItem.State.FAILED;
+            item.detail = "换音色失败：" + error.getMessage();
+        }
+    }
     private void unpackJar(TransferItem item, Path outputDirectory) throws Exception {
         Path target = unique(outputDirectory.resolve(baseName(item.source) + "_jar"));
         Files.createDirectories(target);

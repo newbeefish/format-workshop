@@ -70,7 +70,7 @@ final class TrackPicker {
         double totalSeconds = Math.max(1, score.seconds());
 
         TrackList trackList = new TrackList(rows);
-        PianoRoll roll = new PianoRoll(rows, totalSeconds, audio, ffmpeg);
+        PianoRoll roll = new PianoRoll(rows, totalSeconds, score.bpm, audio, ffmpeg);
         trackList.setRoll(roll);
 
         JPanel root = new JPanel(new BorderLayout(8, 8));
@@ -367,13 +367,15 @@ final class TrackPicker {
 
         private final List<TrackRow> rows;
         private final double totalSeconds;
+        private final double bpm;
         private BufferedImage spectrum;
         private double progressSeconds;
         private TrackRow focusRow;
 
-        PianoRoll(List<TrackRow> rows, double totalSeconds, Path audio, Path ffmpeg) {
+        PianoRoll(List<TrackRow> rows, double totalSeconds, double bpm, Path audio, Path ffmpeg) {
             this.rows = rows;
             this.totalSeconds = totalSeconds;
+            this.bpm = bpm;
             setBackground(PANEL);
             setPreferredSize(new Dimension(760, 560));
             if (audio != null && ffmpeg != null && Files.isRegularFile(audio)) {
@@ -495,7 +497,7 @@ final class TrackPicker {
                 boolean dim = this.focusRow != null && this.focusRow != row;
                 g.setColor(dim ? withAlpha(row.color, 0.25f) : row.color);
                 for (Score.Note note : row.part.notes) {
-                    double secondsPerTick = 60.0 / (120.0 * 480.0);
+                    double secondsPerTick = 60.0 / (this.bpm * 480.0);
                     double start = note.start() * secondsPerTick;
                     double length = Math.max(0.04, note.duration() * secondsPerTick);
                     int x = gridLeft + (int) (gridWidth * (start / this.totalSeconds));

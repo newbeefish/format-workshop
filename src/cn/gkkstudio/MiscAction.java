@@ -26,7 +26,10 @@ enum MiscAction {
             "把校验文件拖进来即可，自动找同名原文件", Set.of("sha256", "md5", "txt"), false),    QR_GENERATE("生成二维码", "把文字/网址做成二维码图片",
             "在“参数”里填内容，输出 qr.png", Set.of(""), false),
     QR_READ("识别二维码", "从图片里读出二维码内容",
-            "输出同名 .txt", Set.of("png", "jpg", "jpeg", "bmp", "gif"), false),    HASH("计算哈希", "生成 SHA-256 / MD5 校验值",
+            "输出同名 .txt", Set.of("png", "jpg", "jpeg", "bmp", "gif"), false),    MIDI_RETIMBRE("MIDI 换音色", "把 MIDI 里的乐器换成别的",
+              "在“参数”里填目标音色：0~127 数字，或 flute / violin / 长笛 这类名字",
+              Set.of("mid", "midi"), false),
+      HASH("计算哈希", "生成 SHA-256 / MD5 校验值",
             "输出 .sha256 文本，可用来校验文件是否损坏", Set.of(""), false),
     BASE64_ENCODE("Base64 编码", "把文件编码成 base64 文本",
             "输出 .b64", Set.of(""), false),
@@ -69,7 +72,7 @@ enum MiscAction {
     String category() {
         return switch (this) {
             case ZPAQ_PACK, ZPAQ_UNPACK, ZPAQ_TEST_PASSWORD, SEVENZ_PACK, SEVENZ_UNPACK, XZ_PACK, XZ_UNPACK, JAR_PACK, JAR_UNPACK, ARCHIVE_CONVERT, ZIP_PACK, ZIP_UNPACK, TAR_PACK, TAR_UNPACK -> "压缩打包";
-            case HASH_VERIFY, QR_GENERATE, QR_READ, HASH, BASE64_ENCODE, BASE64_DECODE, RENAME, TOUCH -> "校验与文本";
+            case HASH_VERIFY, QR_GENERATE, QR_READ, HASH, BASE64_ENCODE, BASE64_DECODE, RENAME, TOUCH, MIDI_RETIMBRE -> "校验与文本";
             case IMG_TO_PDF, PDF_TO_IMG, POLYGLOT_PACK, POLYGLOT_UNPACK -> "文档与图片";
             case ASM_BUILD, ISO_PACK, ISO_UNPACK, ISO_MOUNT, APK_SIGN -> "开发工具";
         };

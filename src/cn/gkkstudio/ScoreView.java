@@ -34,7 +34,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.table.DefaultTableModel;
 
 /**
- * 扒谱板块：拖入音频 → 引擎分离声部并转写 → 导出 MIDI / MusicXML / ABC / LilyPond / 简谱。
+ * 音乐转 MIDI 板块：拖入歌曲 → 分离人声 → pYIN 跟主旋律 → 导出一个 MIDI。
  *
  * <p>引擎在 {@code app\engine}（便携 Python + 模型），进度靠读它的 {@code ##PROGRESS} 行。
  */
@@ -57,9 +57,21 @@ final class ScoreView extends JPanel implements BoardView {
             "4 声部（人声 / 鼓 / 贝斯 / 其他）", "6 声部（+ 吉他 / 钢琴）"});
     private final JComboBox<String> mergeBox = new JComboBox<>(new String[]{"全部保留", "合并到 16 轨", "合并到 8 轨", "合并到 4 轨"});
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(defaultThreads(), 1, 128, 1));
+    /** 先去网上找现成的 MIDI（人工编曲，比转写更像原曲）。 */
+    private final JCheckBox webBox = new JCheckBox("先找网上现成的 MIDI", true);
+    /** 顺便导出一份试听 WAV（旋律用钢琴弹），方便直接听对不对。 */
+    private final JCheckBox previewBox = new JCheckBox("顺便导出试听 WAV", true);
+    /** 去噪强度：保留最多 / 平衡 / 更干净。 */
+    private final JComboBox<String> cleanBox = new JComboBox<>(new String[]{
+            "保留最多（音最全，可能带点杂音）", "平衡", "更干净（可能漏音）"});
     private final JCheckBox vocalBox = new JCheckBox("保留人声轨", true);
     private final JCheckBox vocalAudioBox = new JCheckBox("导出纯净人声（WAV）", false);
     private final JCheckBox stemPickBox = new JCheckBox("单独导出乐器…", false);
+    private final JCheckBox pureMusicBox = new JCheckBox("纯音乐版（人声换乐器）", false);
+    /** 认歌模式：只出一条主旋律 MIDI（默认开）。 */
+    private final JCheckBox songModeBox = new JCheckBox("认歌模式：只出一条主旋律 MIDI", true);
+    /** 纯音乐版用哪个音色。 */
+    private MelodyAudio.Timbre pureTimbre = MelodyAudio.Timbre.FLUTE;
     /** "单独导出乐器…"时候选中的声部。 */
     private final java.util.Set<String> pickedStems = new java.util.LinkedHashSet<>(
             java.util.List.of("drums", "bass", "other"));
@@ -73,7 +85,7 @@ final class ScoreView extends JPanel implements BoardView {
     private final JCheckBox lyBox = new JCheckBox("Lily", true);
     private final JCheckBox txtBox = new JCheckBox("简谱", true);
     private final JTextField outputField = new JTextField();
-    private final JButton startButton = UiKit.primaryButton("开始扒谱");
+    private final JButton startButton = UiKit.primaryButton("转成 MIDI");
     private final JButton cancelButton = UiKit.secondaryButton("取消");
     private final JProgressBar progress = new JProgressBar();
     private final JLabel statusLabel = new JLabel("把音频拖进来，或点“添加文件”");
@@ -104,7 +116,7 @@ final class ScoreView extends JPanel implements BoardView {
         this.setTransferHandler(new DropHandler());
         fillQualities();
         // 单轨（不分声部）时默认抽主旋律：整段扒出来的多声部很难听出歌，抽一条线更容易认
-        this.melodyBox.setSelected(this.stemsBox.getSelectedIndex() == 0);
+        this.melodyBox.setSelected(true);
     }
 
     // ------------------------------------------------------------------ 接口
@@ -125,6 +137,21 @@ final class ScoreView extends JPanel implements BoardView {
     }
 
     /** 递归删目录，删不掉就算了。 */
+    /** 删中间目录；删完如果上层的 .fw-temp 空了，一起收掉。 */
+    private void deleteWork(Path workDir) {
+        deleteTree(workDir);
+        Path parent = workDir.getParent();
+        if (parent != null && Files.isDirectory(parent)) {
+            try (var stream = Files.list(parent)) {
+                if (stream.findAny().isEmpty()) {
+                    Files.deleteIfExists(parent);
+                }
+            } catch (Exception ignored) {
+                // 收不掉就算了
+            }
+        }
+    }
+
     private static void deleteTree(Path root) {
         if (root == null || !Files.exists(root)) {
             return;
@@ -255,7 +282,7 @@ final class ScoreView extends JPanel implements BoardView {
         drop.setLayout(new BoxLayout(drop, BoxLayout.Y_AXIS));
         drop.setBorder(BorderFactory.createEmptyBorder(24, 24, 24, 24));
         drop.setPreferredSize(new Dimension(0, 200));
-        JLabel title = new JLabel("添加要扒谱的音频", JLabel.CENTER);
+        JLabel title = new JLabel("拖入歌曲，转成一个 MIDI", JLabel.CENTER);
         title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 19.0f));
         title.setForeground(UiKit.TEXT);
         JLabel hint = new JLabel("拖进来，或点下面的按钮选择；一首歌一条队列", JLabel.CENTER);
@@ -285,7 +312,7 @@ final class ScoreView extends JPanel implements BoardView {
         listCard.setBorder(BorderFactory.createEmptyBorder(16, 20, 16, 20));
         JPanel header = new JPanel(new BorderLayout());
         header.setOpaque(false);
-        JLabel count = new JLabel("待扒谱的文件");
+        JLabel count = new JLabel("待转 MIDI 的歌曲");
         count.setFont(count.getFont().deriveFont(java.awt.Font.BOLD, 15.0f));
         count.setForeground(UiKit.TEXT);
         header.add(count, BorderLayout.WEST);
@@ -351,106 +378,73 @@ final class ScoreView extends JPanel implements BoardView {
         body.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.setMaximumSize(new Dimension(268, Integer.MAX_VALUE));
 
-        JLabel title = new JLabel("扒谱设置");
+        JLabel title = new JLabel("音乐转 MIDI");
         title.setFont(title.getFont().deriveFont(java.awt.Font.BOLD, 18.0f));
         title.setForeground(UiKit.TEXT);
         title.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(title);
-        body.add(Box.createVerticalStrut(4));
+        body.add(Box.createVerticalStrut(6));
 
-        body.add(this.row("质量", this.qualityBox, "越高越准也越慢"));
+        JLabel note = new JLabel("<html>把歌拖到左边，点开始。<br>"
+                + "会自动分离人声、跟出主旋律、<br>对齐节拍，只导出一个 MIDI。</html>");
+        note.setForeground(UiKit.MUTED);
+        note.setFont(note.getFont().deriveFont(12.0f));
+        note.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(note);
+        body.add(Box.createVerticalStrut(10));
+
+        JLabel threadsLabel = new JLabel("线程数");
+        threadsLabel.setForeground(UiKit.MUTED);
+        threadsLabel.setFont(threadsLabel.getFont().deriveFont(12.0f));
+        threadsLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(threadsLabel);
         body.add(Box.createVerticalStrut(2));
-        body.add(this.row("声部", this.stemsBox, "决定要不要分离人声/鼓/贝斯"));
+        this.threadsSpinner.setMaximumSize(new Dimension(268, 28));
+        this.threadsSpinner.setPreferredSize(new Dimension(268, 28));
+        this.threadsSpinner.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.threadsSpinner.setToolTipText("CPU 线程越多越快（建议核心数的一半左右）");
+        body.add(this.threadsSpinner);
+        body.add(Box.createVerticalStrut(8));
+
+        JLabel cleanLabel = new JLabel("去噪强度");
+        cleanLabel.setForeground(UiKit.MUTED);
+        cleanLabel.setFont(cleanLabel.getFont().deriveFont(12.0f));
+        cleanLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(cleanLabel);
         body.add(Box.createVerticalStrut(2));
-        body.add(this.row("合并轨道", this.mergeBox, "超过上限时按家族合并"));
-        // 四个勾选项挤成 2×2，省下三行高度
-        JPanel options = new JPanel(new java.awt.GridLayout(2, 2, 4, 2));
-        options.setOpaque(false);
-        options.setAlignmentX(Component.LEFT_ALIGNMENT);
-        options.setMaximumSize(new Dimension(268, 56));
-        options.setMinimumSize(new Dimension(268, 44));
-        this.vocalBox.setOpaque(false);
-        this.vocalBox.setText("保留人声");
-        this.vocalBox.setToolTipText("不勾则人声轨不导出（伴奏谱更干净）");
-        this.vocalBox.setFont(this.vocalBox.getFont().deriveFont(11.0f));
-        this.vocalAudioBox.setOpaque(false);
-        this.vocalAudioBox.setText("人声 WAV");
-        this.vocalAudioBox.setToolTipText("把分离出来的 vocals 轨单独存成 WAV");
-        this.vocalAudioBox.setFont(this.vocalAudioBox.getFont().deriveFont(11.0f));
-        this.melodyBox.setOpaque(false);
-        this.melodyBox.setText("只要旋律");
-        this.melodyBox.setToolTipText("只保留一条单声部旋律线，适合认歌");
-        this.melodyBox.setFont(this.melodyBox.getFont().deriveFont(11.0f));
-        this.advancedBox.setOpaque(false);
-        this.advancedBox.setText("高级选轨");
-        this.advancedBox.setToolTipText("跑完弹窗自己挑轨道，可试听、看频谱");
-        this.advancedBox.setFont(this.advancedBox.getFont().deriveFont(11.0f));
-        this.stemPickBox.setOpaque(false);
-        this.stemPickBox.setToolTipText("勾选后立刻选乐器，跑完把选中的乐器导成无损 WAV");
-        this.stemPickBox.addActionListener(event -> {
-            if (!this.stemPickBox.isSelected()) {
-                return;
-            }
-            if (this.askStems()) {
-                this.appendLog("单轨导出：" + String.join(" + ", this.pickedStems)
-                        + (this.mergePicked ? "（合成一份文件）" : "（每个乐器各一个文件）"));
-            } else {
-                this.stemPickBox.setSelected(false);
-            }
-        });
-        this.stemPickBox.setFont(this.stemPickBox.getFont().deriveFont(11.0f));
-        options.add(this.stemPickBox);
-        options.add(this.vocalBox);
-        options.add(this.vocalAudioBox);
-        options.add(this.melodyBox);
-        options.add(this.advancedBox);
-        body.add(options);
-        body.add(Box.createVerticalStrut(3));
+        this.cleanBox.setMaximumSize(new Dimension(268, 28));
+        this.cleanBox.setPreferredSize(new Dimension(268, 28));
+        this.cleanBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.cleanBox.setToolTipText("杂音多就选更干净；缺音就选保留最多");
+        body.add(this.cleanBox);
+        body.add(Box.createVerticalStrut(6));
 
-        body.add(this.row("线程数", this.threadsSpinner, "CPU 线程越多越快（建议核心数的一半）"));
-        body.add(Box.createVerticalStrut(4));
+        this.webBox.setOpaque(false);
+        this.webBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.webBox.setFont(this.webBox.getFont().deriveFont(11.5f));
+        this.webBox.setToolTipText("读音频里的作者/标题，去 bitmidi 搜现成的编曲 MIDI；找不到再自己转");
+        body.add(this.webBox);
+        body.add(Box.createVerticalStrut(6));
+        this.previewBox.setOpaque(false);
+        this.previewBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        this.previewBox.setFont(this.previewBox.getFont().deriveFont(11.5f));
+        this.previewBox.setToolTipText("把扒出来的旋律用钢琴弹一遍存成 wav，直接对比原曲");
+        body.add(this.previewBox);
+        body.add(Box.createVerticalStrut(6));
 
-        JLabel formatLabel = new JLabel("导出格式");
-        formatLabel.setForeground(UiKit.MUTED);
-        formatLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        body.add(formatLabel);
-        body.add(Box.createVerticalStrut(2));
-        JPanel formats = new JPanel(new java.awt.GridLayout(2, 3, 2, 0));
-        formats.setOpaque(false);
-        formats.setAlignmentX(Component.LEFT_ALIGNMENT);
-        formats.setMaximumSize(new Dimension(268, 40));
-        formats.setMinimumSize(new Dimension(268, 32));
-        this.midBox.setToolTipText("标准 MIDI（Type 1，多轨）");
-        this.xmlBox.setToolTipText("MusicXML，MuseScore 等能打开");
-        this.abcBox.setToolTipText("ABC 记谱（纯文本乐谱）");
-        this.lyBox.setToolTipText("LilyPond 源码，可编译成漂亮 PDF");
-        this.txtBox.setToolTipText("简谱文本，方便手改");
-        for (JCheckBox box : new JCheckBox[]{this.midBox, this.xmlBox, this.abcBox, this.lyBox, this.txtBox}) {
-            box.setOpaque(false);
-            box.setFont(box.getFont().deriveFont(11.0f));
-            formats.add(box);
-        }
-        body.add(formats);
-        body.add(Box.createVerticalStrut(4));
-
-        // 保存位置：路径框 + "…" 按钮并排，省掉标题行
-        JPanel outputRow = new JPanel(new java.awt.BorderLayout(4, 0));
-        outputRow.setOpaque(false);
-        outputRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-        outputRow.setMaximumSize(new Dimension(268, 30));
         this.outputField.setText(this.rootDirectory.resolve("output").toString());
-        this.outputField.setToolTipText("扒谱导出到哪个文件夹");
-        this.outputField.setPreferredSize(new Dimension(228, 28));
-        this.outputField.setMaximumSize(new Dimension(228, 28));
-        JButton chooseOutput = UiKit.secondaryButton("…");
-        chooseOutput.setToolTipText("更改文件夹");
-        chooseOutput.setPreferredSize(new Dimension(36, 28));
-        chooseOutput.setMaximumSize(new Dimension(36, 28));
-        chooseOutput.addActionListener(event -> this.chooseOutput());
-        outputRow.add(this.outputField, java.awt.BorderLayout.CENTER);
-        outputRow.add(chooseOutput, java.awt.BorderLayout.EAST);
-        body.add(outputRow);
+        this.outputField.setToolTipText("MIDI 存到哪里");
+        this.outputField.setMaximumSize(new Dimension(268, 28));
+        this.outputField.setPreferredSize(new Dimension(268, 28));
+        this.outputField.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(this.outputField);
         body.add(Box.createVerticalStrut(4));
+        JButton chooseOutput = UiKit.secondaryButton("更改文件夹…");
+        chooseOutput.setAlignmentX(Component.LEFT_ALIGNMENT);
+        chooseOutput.setMaximumSize(new Dimension(268, 28));
+        chooseOutput.addActionListener(event -> this.chooseOutput());
+        body.add(chooseOutput);
+        body.add(Box.createVerticalStrut(8));
 
         this.statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
         this.logArea.setEditable(false);
@@ -461,22 +455,17 @@ final class ScoreView extends JPanel implements BoardView {
         this.logArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         JScrollPane logScroll = new JScrollPane(this.logArea);
         logScroll.setBorder(BorderFactory.createEmptyBorder());
-        logScroll.setPreferredSize(new Dimension(268, 96));
-        logScroll.setMaximumSize(new Dimension(268, 240));
+        logScroll.setPreferredSize(new Dimension(268, 120));
+        logScroll.setMaximumSize(new Dimension(268, Integer.MAX_VALUE));
         logScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(logScroll);
-        // 多余的高度交给这块空白，避免 BoxLayout 去挤压别的控件（以前线程数那一整行会被压没）
-        body.add(Box.createVerticalGlue());
 
-        // 内容偶尔还会比卡片高一点点：套一层透明滚动条，永远不裁切
         JScrollPane bodyScroll = new JScrollPane(body);
         bodyScroll.setBorder(BorderFactory.createEmptyBorder());
         bodyScroll.setOpaque(false);
         bodyScroll.getViewport().setOpaque(false);
         bodyScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
-        bodyScroll.setPreferredSize(new Dimension(286, 0));
         bodyScroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
-        bodyScroll.getVerticalScrollBar().setUnitIncrement(16);
         bodyScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
         card.add(bodyScroll, BorderLayout.CENTER);
 
@@ -673,6 +662,52 @@ final class ScoreView extends JPanel implements BoardView {
         }
     }
 
+    /** 列出搜到的候选让用户挑；取消/关闭返回 null（表示自己转）。 */
+    private MidiFinder.Hit askMidi(java.util.List<MidiFinder.Hit> hits) {
+        Object[] options = new Object[hits.size() + 1];
+        for (int index = 0; index < hits.size(); index++) {
+            options[index] = hits.get(index);
+        }
+        options[hits.size()] = "都不要，自己转";
+        Object choice = JOptionPane.showInputDialog(this,
+                "网上找到这些 MIDI，选一条下载：", "现成的 MIDI",
+                JOptionPane.PLAIN_MESSAGE, null, options, options[0]);
+        return choice instanceof MidiFinder.Hit hit ? hit : null;
+    }
+
+    /** 选纯音乐版的旋律音色；取消返回 false。 */
+    private boolean askPureTimbre() {
+        Object choice = JOptionPane.showInputDialog(this, "旋律用哪种乐器演奏？", "纯音乐版",
+                JOptionPane.PLAIN_MESSAGE, null, MelodyAudio.Timbre.values(), this.pureTimbre);
+        if (choice instanceof MelodyAudio.Timbre timbre) {
+            this.pureTimbre = timbre;
+            this.appendLog("纯音乐版：旋律用" + timbre.label + "，跑完输出 <歌名>_纯音乐.wav");
+            return true;
+        }
+        return false;
+    }
+
+    /** 把主旋律渲染成乐器声，再和伴奏混成纯音乐。 */
+    private void exportPureMusic(Score melody, ScoreEngine.Result result, Path source, Path output) {
+        try {
+            Path instrumental = result.instrumental();
+            if (instrumental == null || !Files.isRegularFile(instrumental)) {
+                this.appendLog("没有伴奏音频（声部要选 2 / 4 / 6 才会分离），跳过纯音乐版");
+                return;
+            }
+            double seconds = Math.max(1.0, result.seconds() > 0 ? result.seconds() : melody.seconds());
+            Path temp = Files.createTempDirectory("format-workshop-melody-")
+                    .resolve("melody.wav");
+            MelodyAudio.renderToWav(melody, seconds, this.pureTimbre, temp);
+            Path target = output.resolve(safeName(source) + "_纯音乐.wav");
+            MelodyAudio.mix(instrumental, temp, target, 0.85);
+            this.appendLog("纯音乐版：已导出 " + target.getFileName() + "（旋律 " + this.pureTimbre.label + "）");
+            Files.deleteIfExists(temp);
+        } catch (Exception error) {
+            this.appendLog("纯音乐版失败：" + error.getMessage());
+        }
+    }
+
     /** 多选要导出的乐器；取消返回 false。 */
     private boolean askStems() {
         String[][] options = {
@@ -731,7 +766,7 @@ final class ScoreView extends JPanel implements BoardView {
             return;
         }
         if (this.queue.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "先把要扒谱的音频拖进来。", "还没有文件", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(this, "先把要转 MIDI 的歌曲拖进来。", "还没有文件", JOptionPane.WARNING_MESSAGE);
             return;
         }
         String problem = ScoreEngine.diagnose(engineDirectory());
@@ -754,41 +789,13 @@ final class ScoreView extends JPanel implements BoardView {
                     JOptionPane.ERROR_MESSAGE);
             return;
         }
-        ScoreEngine.Quality quality = (ScoreEngine.Quality) this.qualityBox.getSelectedItem();
-        int stems = switch (this.stemsBox.getSelectedIndex()) {
-            case 1 -> 2;
-            case 2 -> 4;
-            case 3 -> 6;
-            default -> 0;
-        };
-        int mergeTo = switch (this.mergeBox.getSelectedIndex()) {
-            case 1 -> 16;
-            case 2 -> 8;
-            case 3 -> 4;
-            default -> 0;
-        };
+        // 固定参数：认歌模式只要一条主旋律，输出一个 MIDI
+        ScoreEngine.Quality quality = ScoreEngine.Quality.FAST;
+        int stems = 2;
+        int mergeTo = 0;
         int threads = (Integer) this.threadsSpinner.getValue();
-        boolean vocal = this.vocalBox.isSelected();
-        List<String> formats = new ArrayList<>();
-        if (this.midBox.isSelected()) {
-            formats.add("mid");
-        }
-        if (this.xmlBox.isSelected()) {
-            formats.add("musicxml");
-        }
-        if (this.abcBox.isSelected()) {
-            formats.add("abc");
-        }
-        if (this.lyBox.isSelected()) {
-            formats.add("ly");
-        }
-        if (this.txtBox.isSelected()) {
-            formats.add("txt");
-        }
-        if (formats.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "至少选一种导出格式。", "没选格式", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
+        boolean vocal = true;
+        List<String> formats = List.of("mid");
 
         this.running = true;
         this.cancelled.set(false);
@@ -853,7 +860,7 @@ final class ScoreView extends JPanel implements BoardView {
                 this.model.setValueAt("扒谱中…", row, 2);
                 this.model.setValueAt("0%", row, 3);
             });
-            Path workDir = output.resolve(safeName(source) + "_中间文件");
+            Path workDir = output.resolve(".fw-temp").resolve(safeName(source));
             lastWorkDir = workDir;
             this.appendLog("开始：" + source.getFileName());
             String sourceExtension = MediaEngine.extension(source);
@@ -895,10 +902,41 @@ final class ScoreView extends JPanel implements BoardView {
                 continue;
             }
             long started = System.currentTimeMillis();
+            // 先清掉上一次可能没删干净的中间目录
+            this.deleteWork(output.resolve(".fw-temp"));
+
+            if (this.webBox.isSelected()) {
+                java.util.List<MidiFinder.Hit> hits = MidiFinder.search(
+                        this.tools.ffmpeg(), source, this::appendLog);
+                if (!hits.isEmpty()) {
+                    MidiFinder.Hit chosen = this.askMidi(hits);
+                    if (chosen != null) {
+                        Path found = MidiFinder.download(chosen, output, source, this::appendLog);
+                        if (found != null) {
+                            this.appendLog("用的是网上现成的编曲 MIDI：" + found.getFileName());
+                            SwingUtilities.invokeLater(() -> {
+                                this.model.setValueAt("完成（网络版）", row, 2);
+                                this.model.setValueAt("100%", row, 3);
+                            });
+                            done++;
+                            continue;
+                        }
+                    } else {
+                        this.appendLog("没选网上的，自己转");
+                    }
+                } else {
+                    this.appendLog("网上没找到，自己转");
+                }
+            }
             try {
                 ScoreEngine engine = new ScoreEngine(engineDirectory(), this.tools.ffmpeg());
+                engine.melodyClean = String.valueOf(this.cleanBox.getSelectedIndex());
                 this.engine = engine;
-                ScoreEngine.Result result = engine.run(source, workDir, quality, stems, threads, vocal,
+                ScoreEngine.Result result = engine.run(source, workDir, quality,
+                        this.songModeBox.isSelected() ? Math.max(2, stems) : stems,
+                        threads, vocal,
+                        this.melodyBox.isSelected() || this.pureMusicBox.isSelected(),
+                        this.pureMusicBox.isSelected(), this.songModeBox.isSelected(),
                         (percent, message) -> {
                             SwingUtilities.invokeLater(() -> {
                                 this.model.setValueAt(message, row, 2);
@@ -958,6 +996,27 @@ final class ScoreView extends JPanel implements BoardView {
                     }
                 }
                 Score score = result.toScore(mergeTo, vocal, this.melodyBox.isSelected());
+
+                if (this.pureMusicBox.isSelected()) {
+                    // 纯音乐版：旋律（优先用引擎 pYIN 抽出来的那条）
+                    Score melodyForAudio = score;
+                    List<Score.Part> melodyParts = new ArrayList<>();
+                    for (Score.Part part : score.parts) {
+                        if (part.name != null && part.name.startsWith("主旋律")) {
+                            melodyParts.add(part);
+                        }
+                    }
+                    if (!melodyParts.isEmpty()) {
+                        Score only = new Score();
+                        only.resolution = score.resolution;
+                        only.bpm = score.bpm;
+                        only.parts.addAll(melodyParts);
+                        melodyForAudio = only;
+                    } else {
+                        melodyForAudio = Melody.extract(score);
+                    }
+                    this.exportPureMusic(melodyForAudio, result, source, output);
+                }
                 if (this.advancedBox.isSelected()) {
                     java.util.List<Score.Part> pickedTracks = TrackPicker.pick(this, score, source, this.tools.ffmpeg());
                     if (pickedTracks != null) {
@@ -1000,9 +1059,20 @@ final class ScoreView extends JPanel implements BoardView {
                 double seconds = (System.currentTimeMillis() - started) / 1000.0;
                 this.appendLog(String.format("完成：%d 条轨、%d 个音，用时 %.0f 秒，导出 %d 个文件（外加每轨 %d 份）",
                         score.nonEmpty().size(), score.noteCount(), seconds, exported, score.nonEmpty().size()));
-                // 全部导出完了：把 <名字>_中间文件 删掉，输出目录只留成品
+                if (this.previewBox.isSelected()) {
+                    try {
+                        double total = Math.max(1.0, result.seconds() > 0
+                                ? result.seconds() : score.seconds());
+                        Path preview = output.resolve(safeName(source) + "_试听.wav");
+                        MelodyAudio.renderToWav(score, total, MelodyAudio.Timbre.PIANO, preview);
+                        this.appendLog("试听：已导出 " + preview.getFileName() + "（钢琴弹的旋律）");
+                    } catch (Exception previewError) {
+                        this.appendLog("试听导出失败：" + previewError.getMessage());
+                    }
+                }
+                // 全部导出完了：把中间目录删掉，输出目录只留成品
                 if (!"1".equals(System.getenv("FW_KEEP_WORK"))) {
-                    deleteTree(workDir);
+                    this.deleteWork(workDir);
                 }
                 SwingUtilities.invokeLater(() -> {
                     this.model.setValueAt("完成", row, 2);
@@ -1012,7 +1082,7 @@ final class ScoreView extends JPanel implements BoardView {
             } catch (Exception exception) {
                 failed++;
                 // 失败的这一轮不要留下 <名字>_中间文件 之类的残渣
-                deleteTree(workDir);
+                this.deleteWork(workDir);
                 String message = exception.getMessage() == null ? exception.toString() : exception.getMessage();
                 this.appendLog("失败：" + source.getFileName() + " → " + message);
                 SwingUtilities.invokeLater(() -> {
@@ -1022,7 +1092,7 @@ final class ScoreView extends JPanel implements BoardView {
             }
         }
         if (this.cancelled.get() && lastWorkDir != null) {
-            deleteTree(lastWorkDir);
+            this.deleteWork(lastWorkDir);
         }
         int finished = done;
         int broken = failed;

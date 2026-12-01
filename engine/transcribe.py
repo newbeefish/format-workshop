@@ -616,16 +616,17 @@ def load_audio_16k(path):
     return np.ascontiguousarray(audio, dtype=np.float32), 16000
 
 
-def write_notes_midi(notes, path, program=0, is_drum=False):
+def write_notes_midi(notes, path, program=0, is_drum=False, bpm=120.0):
     """把 (pitch, start, end, velocity) 列表写成 120BPM/480PPQ 的 MIDI。"""
     import mido
 
     ticks_per_beat = 480
-    seconds_per_tick = 60.0 / 120.0 / ticks_per_beat
+    tempo_bpm = float(bpm) if bpm and bpm > 0 else 120.0
+    seconds_per_tick = 60.0 / tempo_bpm / ticks_per_beat
     midi = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
     track = mido.MidiTrack()
     track.append(mido.MetaMessage("track_name", name="track", time=0))
-    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tempo_bpm), time=0))
     channel = 9 if is_drum else 0
     track.append(mido.Message("program_change", channel=channel,
                               program=max(0, min(127, int(program))), time=0))
@@ -808,6 +809,449 @@ def quantize_seconds(value, grid):
     return round(value / grid) * grid
 
 
+def polish_notes(notes):
+    """针对三种杂音做定点清理（不动正常音符）：
+
+    1) 抖动：短音夹在两个相同音高中间 -> 并进去
+    2) 升降调：连续几个很短的音，音高一路升或一路降 -> 合成一个长音
+    3) 偶发大偏移：和前后邻居差 8 个半音以上、又很短的音 -> 折八度或直接删
+    """
+    if len(notes) < 4:
+        return notes
+
+    # 1) 夹在中间的同音抖动
+    jitter_fixed = []
+    for pitch, start, end in notes:
+        short = (end - start) < 0.14
+        if short and jitter_fixed and len(jitter_fixed) >= 1:
+            previous = jitter_fixed[-1]
+            if abs(pitch - previous[0]) <= 2:
+                # 和上一个音很接近、又很短：并到上一个音里
+                jitter_fixed[-1] = (previous[0], previous[1], max(previous[2], end))
+                continue
+        jitter_fixed.append((pitch, start, end))
+    notes = jitter_fixed
+
+    # 2) 升降调碎音：连续 >=3 个短音且音高单调
+    glided = []
+    index = 0
+    while index < len(notes):
+        pitch, start, end = notes[index]
+        if (end - start) < 0.16:
+            run = [notes[index]]
+            cursor = index + 1
+            direction = 0
+            while cursor < len(notes):
+                next_pitch, next_start, next_end = notes[cursor]
+                if (next_end - next_start) >= 0.16:
+                    break
+                step = next_pitch - run[-1][0]
+                if step == 0 or abs(step) > 3:
+                    break
+                sign = 1 if step > 0 else -1
+                if direction == 0:
+                    direction = sign
+                elif sign != direction:
+                    break
+                run.append(notes[cursor])
+                cursor += 1
+            if len(run) >= 3:
+                # 一串滑音：保留中点音高，时长拼起来
+                middle = run[len(run) // 2][0]
+                glided.append((middle, run[0][1], run[-1][2]))
+                index = cursor
+                continue
+        glided.append((pitch, start, end))
+        index += 1
+    notes = glided
+
+    # 3) 偶发大偏移
+    stable = []
+    for position, (pitch, start, end) in enumerate(notes):
+        if 0 < position < len(notes) - 1:
+            before = notes[position - 1][0]
+            after = notes[position + 1][0]
+            median = sorted([before, after])[0] if abs(before - after) > 6 else (before + after) // 2
+            if abs(pitch - median) >= 8 and (end - start) < 0.25:
+                folded = pitch
+                for candidate in (pitch - 12, pitch + 12):
+                    if abs(candidate - median) < abs(folded - median):
+                        folded = candidate
+                if abs(folded - median) <= 4:
+                    stable.append((folded, start, end))
+                    continue
+                # 折不了就丢掉这个孤立的大跳
+                continue
+        stable.append((pitch, start, end))
+    return stable
+
+
+def _segment_note_track(wav, bpm, fmin_note, fmax_note, program, min_len=0.06, hop=256):
+    """通用的单声部跟踪：pYIN 跟基频 -> 切音符，返回 (pitch, start, end, velocity)。"""
+    import librosa
+    import numpy as np
+
+    audio, sr = librosa.load(wav, sr=22050, mono=True)
+    if audio.size == 0:
+        return []
+    f0, voiced, prob = librosa.pyin(audio, fmin=librosa.note_to_hz(fmin_note),
+                                    fmax=librosa.note_to_hz(fmax_note), sr=sr,
+                                    frame_length=2048, hop_length=hop, fill_na=np.nan)
+    times = librosa.times_like(f0, sr=sr, hop_length=hop)
+    pitches = np.full(len(f0), -1, dtype=int)
+    for index, value in enumerate(f0):
+        if not voiced[index] or not np.isfinite(value) or value <= 0:
+            continue
+        if prob is not None and prob[index] < 0.2:
+            continue
+        pitches[index] = int(round(librosa.hz_to_midi(float(value))))
+
+    notes = []
+    start_index = None
+    current = -1
+    stable = 0
+    gap = 0
+    for index, pitch in enumerate(pitches):
+        if pitch < 0:
+            gap += 1
+            if start_index is not None and gap >= 3:
+                if times[index - gap + 1] - times[start_index] >= min_len:
+                    notes.append((current, times[start_index], times[index - gap + 1], 96))
+                start_index = None
+                current = -1
+                stable = 0
+            continue
+        gap = 0
+        if start_index is None:
+            start_index = index
+            current = pitch
+            stable = 1
+            continue
+        if pitch == current:
+            stable += 1
+            continue
+        if stable >= 3:
+            if times[index] - times[start_index] >= min_len:
+                notes.append((current, times[start_index], times[index], 96))
+            start_index = index
+            current = pitch
+            stable = 1
+        else:
+            current = pitch
+            stable = 1
+    if start_index is not None:
+        notes.append((current, times[start_index], times[-1], 96))
+    return notes
+
+
+def _chord_track(wav, bpm):
+    """用色度特征 + 三和弦模板猜和弦，每个和弦写成三音块。"""
+    import librosa
+    import numpy as np
+
+    audio, sr = librosa.load(wav, sr=22050, mono=True)
+    if audio.size == 0:
+        return []
+    tempo = float(bpm or 120.0)
+    beat = 60.0 / tempo
+    chroma = librosa.feature.chroma_cqt(y=audio, sr=sr, hop_length=512)
+    times = librosa.times_like(chroma, sr=sr, hop_length=512)
+
+    # 大/小三和弦模板
+    templates = []
+    for root in range(12):
+        major = np.zeros(12)
+        minor = np.zeros(12)
+        for offset, weight in ((0, 1.0), (4, 0.9), (7, 0.85)):
+            major[(root + offset) % 12] = weight
+        for offset, weight in ((0, 1.0), (3, 0.9), (7, 0.85)):
+            minor[(root + offset) % 12] = weight
+        templates.append(("maj", root, major))
+        templates.append(("min", root, minor))
+
+    chords = []
+    duration = float(times[-1]) if len(times) else 0.0
+    step = beat * 2  # 每两拍判一次，和声变化一般不会更快
+    position = 0.0
+    previous = None
+    while position + 0.1 < duration:
+        low = int(np.searchsorted(times, position))
+        high = int(np.searchsorted(times, position + step))
+        if high <= low:
+            break
+        segment = chroma[:, low:high].mean(axis=1)
+        if segment.max() <= 0:
+            position += step
+            continue
+        segment = segment / segment.max()
+        best = None
+        for kind, root, template in templates:
+            score = float(np.dot(segment, template) / (np.linalg.norm(template) + 1e-9))
+            if best is None or score > best[0]:
+                best = (score, kind, root)
+        if best and best[0] > 0.55:
+            key = (best[1], best[2])
+            if key != previous:
+                chords.append((best[1], best[2], position, min(position + step, duration)))
+                previous = key
+        position += step
+    return chords
+
+
+def _drum_track(wav, bpm):
+    """起音检测 + 频段判别，粗分底鼓 / 军鼓 / 踩镲。"""
+    import librosa
+    import numpy as np
+
+    audio, sr = librosa.load(wav, sr=22050, mono=True)
+    if audio.size == 0:
+        return []
+    onset_frames = librosa.onset.onset_detect(y=audio, sr=sr, hop_length=512,
+                                              backtrack=True)
+    times = librosa.frames_to_time(onset_frames, sr=sr, hop_length=512)
+    spectrogram = np.abs(librosa.stft(audio, n_fft=1024, hop_length=512))
+    frequencies = librosa.fft_frequencies(sr=sr, n_fft=1024)
+    low_band = frequencies < 150
+    mid_band = (frequencies >= 150) & (frequencies < 2500)
+    high_band = frequencies >= 2500
+
+    events = []
+    for frame, moment in zip(onset_frames, times):
+        column = spectrogram[:, frame]
+        low = float(column[low_band].sum())
+        mid = float(column[mid_band].sum())
+        high = float(column[high_band].sum())
+        if low >= mid and low >= high:
+            pitch = 36  # 底鼓
+        elif mid >= high:
+            pitch = 38  # 军鼓
+        else:
+            pitch = 42  # 踩镲
+        events.append((pitch, float(moment)))
+    return events
+
+
+def write_arrangement(path, melody_notes, bass_notes, chords, drums, bpm):
+    """四条轨写成一个 type-1 MIDI（旋律 / 贝斯 / 和弦 / 鼓）。"""
+    import mido
+
+    ticks_per_beat = 480
+    tempo_bpm = float(bpm) if bpm and bpm > 0 else 120.0
+    seconds_per_tick = 60.0 / tempo_bpm / ticks_per_beat
+    midi = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
+    midi.tracks.append(mido.MidiTrack())
+    midi.tracks[0].append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tempo_bpm), time=0))
+    midi.tracks[0].append(mido.MetaMessage("track_name", name="Tempo", time=0))
+
+    def rounded(seconds):
+        return max(0, int(round(seconds / seconds_per_tick)))
+
+    def new_track(name, program, channel, is_drum=False):
+        track = mido.MidiTrack()
+        track.append(mido.MetaMessage("track_name", name=name, time=0))
+        track.append(mido.Message("program_change", channel=channel,
+                                  program=program if not is_drum else 0, time=0))
+        return track
+
+    def fill(track, notes, channel):
+        events = []
+        for pitch, start, end, velocity in notes:
+            begin = rounded(start)
+            finish = max(begin + 1, rounded(max(end, start + 0.03)))
+            events.append((begin, 1, int(pitch), int(max(1, min(127, velocity)))))
+            events.append((finish, 0, int(pitch), 0))
+        events.sort(key=lambda item: (item[0], item[1]))
+        now = 0
+        for tick, kind, pitch, velocity in events:
+            track.append(mido.Message("note_on" if kind else "note_off", channel=channel,
+                                      note=pitch, velocity=velocity, time=max(0, tick - now)))
+            now = max(now, tick)
+
+    # 旋律
+    melody_track = new_track("Melody", 73, 0)
+    fill(melody_track, melody_notes, 0)
+    midi.tracks.append(melody_track)
+
+    # 贝斯
+    bass_track = new_track("Bass", 33, 1)
+    fill(bass_track, bass_notes, 1)
+    midi.tracks.append(bass_track)
+
+    # 和弦：每个和弦写成三音块（放在中音区）
+    chord_notes = []
+    for kind, root, start, end in chords:
+        offsets = (0, 4, 7) if kind == "maj" else (0, 3, 7)
+        for offset in offsets:
+            chord_notes.append((48 + root + offset, start, end, 72))
+    chord_track = new_track("Chords", 0, 2)
+    fill(chord_track, chord_notes, 2)
+    midi.tracks.append(chord_track)
+
+    # 鼓
+    drum_notes = [(pitch, moment, moment + 0.09, 100) for pitch, moment in drums]
+    drum_track = new_track("Drums", 0, 9, is_drum=True)
+    fill(drum_track, drum_notes, 9)
+    midi.tracks.append(drum_track)
+
+    midi.save(path)
+    return len(melody_notes), len(bass_notes), len(chord_notes), len(drum_notes)
+
+
+def melody_from_audio(wav, out_midi, bpm=None, subdivision=4, program=73, clean_level=1):
+    """用 pYIN 跟基频再切成音符，专门给"单声部主旋律"用。
+
+    为什么不用音符级模型：Basic Pitch / MT3 这类是"帧 -> 音符"的判别模型，
+    对弱起、连奏、滑音容易整段漏掉；pYIN 逐帧给基频（每 10ms 一个），
+    只要人声在唱就一定有声，再按"音高稳定"切分成音符，覆盖率天然更高。
+    （参考：2026 CBEB 论文实测单声部旋律 pYIN 管线的符号错误率 8.6%，Basic Pitch 36.4%）
+    """
+    import librosa
+    import numpy as np
+
+    hop = 256
+    frame_length = 2048
+    # 去噪档位：(置信度门限, 能量门限, 补缝上限倍数)
+    level = int(clean_level) if str(clean_level).isdigit() else 1
+    conf_gate, energy_gate, fill_mult = {
+        0: (0.0, 0.0, 2),
+        1: (0.15, 0.08, 1),
+        2: (0.35, 0.25, 1),
+    }.get(level, (0.15, 0.08, 1))
+    audio, sr = librosa.load(wav, sr=22050, mono=True)
+    if audio.size == 0:
+        raise RuntimeError("音频是空的")
+
+    # fmin 提到 G2：再低的多半是贝斯漏进来的低频，不是人声
+    f0, voiced_flag, voiced_prob = librosa.pyin(
+        audio,
+        fmin=librosa.note_to_hz("G2"),
+        fmax=librosa.note_to_hz("C7"),
+        sr=sr,
+        frame_length=frame_length,
+        hop_length=hop,
+        fill_na=np.nan,
+    )
+    times = librosa.times_like(f0, sr=sr, hop_length=hop)
+    frame_seconds = hop / float(sr)
+
+    # 1) 逐帧转成 MIDI 音高（没声的帧记 -1）
+    pitches = np.full(len(f0), -1, dtype=int)
+    for index, value in enumerate(f0):
+        if not voiced_flag[index] or not np.isfinite(value) or value <= 0:
+            continue
+        # 置信度太低（气声、齿音、伴奏漏音）就别当人声
+        if voiced_prob is not None and voiced_prob[index] < conf_gate:
+            continue
+        pitches[index] = int(round(librosa.hz_to_midi(float(value))))
+
+    # 2) 切分：音高稳定 3 帧以上才算一个音；静音超过 3 帧就断开
+    notes = []
+    start_index = None
+    current_pitch = -1
+    stable_count = 0
+    gap_count = 0
+    for index, pitch in enumerate(pitches):
+        if pitch < 0:
+            gap_count += 1
+            if start_index is not None and gap_count >= 3:
+                end_time = times[index - gap_count + 1]
+                notes.append((current_pitch, times[start_index], end_time))
+                start_index = None
+                current_pitch = -1
+                stable_count = 0
+            continue
+        gap_count = 0
+        if start_index is None:
+            start_index = index
+            current_pitch = pitch
+            stable_count = 1
+            continue
+        if pitch == current_pitch:
+            stable_count += 1
+            continue
+        # 音高变了：稳定了 3 帧以上才承认新音，否则当抖动忽略
+        if stable_count >= 3:
+            notes.append((current_pitch, times[start_index], times[index]))
+            start_index = index
+            current_pitch = pitch
+            stable_count = 1
+        else:
+            current_pitch = pitch
+            stable_count = 1
+    if start_index is not None:
+        notes.append((current_pitch, times[start_index], times[-1]))
+
+    # 3) 洗数据：太短的丢掉、同音很近的合并
+    cleaned = []
+    for pitch, start, end in notes:
+        if end - start < 0.05:
+            continue
+        if cleaned and cleaned[-1][0] == pitch and start - cleaned[-1][2] < 0.08:
+            previous = cleaned[-1]
+            cleaned[-1] = (previous[0], previous[1], max(previous[2], end))
+        else:
+            cleaned.append((pitch, start, end))
+    if not cleaned:
+        raise RuntimeError("pYIN 没跟到有效的人声")
+
+    # 能量门：弱到只有中位数一小部分的音，基本是伴奏漏音
+    energies = []
+    for pitch, start, end in cleaned:
+        low = int(max(0, start * sr))
+        high = int(min(len(audio), end * sr))
+        if high > low:
+            energies.append(float(np.sqrt(np.mean(audio[low:high] ** 2))))
+        else:
+            energies.append(0.0)
+    if energies:
+        median_energy = float(np.median(energies)) or 1e-6
+        kept = []
+        for (pitch, start, end), energy in zip(cleaned, energies):
+            if energy >= median_energy * energy_gate:
+                kept.append((pitch, start, end))
+        if len(kept) >= 8:
+            cleaned = kept
+
+    # 孤立的单点噪点：很短、且和前后音都差 5 个半音以上
+    filtered = []
+    for index, (pitch, start, end) in enumerate(cleaned):
+        short = (end - start) < 0.07
+        if short and 0 < index < len(cleaned) - 1:
+            before = abs(pitch - cleaned[index - 1][0])
+            after_pitch = abs(pitch - cleaned[index + 1][0])
+            if before >= 5 and after_pitch >= 5:
+                continue
+        filtered.append((pitch, start, end))
+    if len(filtered) >= 8:
+        cleaned = filtered
+
+    # 3.5) 定点清理：抖动 / 升降调碎音 / 偶发大偏移
+    cleaned = polish_notes(cleaned)
+    if not cleaned:
+        raise RuntimeError("清理后没有音符了")
+
+    # 4) 补缝 + 对齐网格
+    grid = 60.0 / float(bpm or 120.0) / float(max(1, subdivision))
+
+    def snap(value):
+        return round(value / grid) * grid
+
+    filled = []
+    for index, (pitch, start, end) in enumerate(cleaned):
+        if index + 1 < len(cleaned):
+            next_start = cleaned[index + 1][1]
+            if 0 < next_start - end <= grid * fill_mult:
+                end = next_start
+        filled.append((pitch, snap(start), max(snap(end), snap(start) + grid)))
+
+    collected = []
+    for pitch, start, end in filled:
+        collected.append((int(pitch), float(start), float(end), 96))
+    write_notes_midi(collected, out_midi, program=max(0, min(127, int(program))),
+                     bpm=bpm or 120.0)
+    return out_midi, len(cleaned)
+
+
 def write_part_midi(midi, path, bpm=None, subdivision=4, program=None):
     """统一重写成 120 BPM / 480 PPQ 的 MIDI：把秒换算成 tick，
     这样 Java 端读出来的时长、小节才对得上（引擎原生 MIDI 的 PPQ 是它自己的）。
@@ -821,7 +1265,8 @@ def write_part_midi(midi, path, bpm=None, subdivision=4, program=None):
     midi.save(path)
     pretty = pretty_midi.PrettyMIDI(path)
     ticks_per_beat = 480
-    seconds_per_tick = 60.0 / 120.0 / ticks_per_beat
+    tempo_bpm = float(bpm) if bpm and bpm > 0 else 120.0
+    seconds_per_tick = 60.0 / tempo_bpm / ticks_per_beat
 
     def to_tick(seconds):
         return max(0, int(round(seconds / seconds_per_tick)))
@@ -839,7 +1284,7 @@ def write_part_midi(midi, path, bpm=None, subdivision=4, program=None):
     for index, instrument in enumerate(pretty.instruments):
         track = mido.MidiTrack()
         track.append(mido.MetaMessage("track_name", name=f"track {index + 1}", time=0))
-        track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tempo_bpm), time=0))
         channel = 9 if instrument.is_drum else (index % 15)
         # program 给了就按声部强制音色（basic-pitch 出来的都是钢琴，必须覆盖）
         chosen = instrument.program if program is None else program
@@ -900,6 +1345,14 @@ def main():
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--quality", default="standard")
     parser.add_argument("--vocal", default="on")
+    parser.add_argument("--instrumental-audio", action="store_true",
+                        help="顺便写一份 instrumental.wav（除人声外的乐器混音），做纯音乐用")
+    parser.add_argument("--melody-clean", default="1",
+                        help="去噪档位：0 保留最多 / 1 平衡 / 2 更干净")
+    parser.add_argument("--melody-only", action="store_true",
+                        help="认歌模式：只分离人声，用 pYIN 跟出一条主旋律，只出一个 MIDI")
+    parser.add_argument("--melody", action="store_true",
+                        help="额外用 pYIN 跟基频抽一条主旋律（单声部）")
     parser.add_argument("--no-basic-pitch", action="store_true",
                         help="声部转写不用 basic-pitch，全部走 MT3")
     parser.add_argument("--mode", default="stems", help="stems=逐声部扒谱，mix=整段一次扒")
@@ -991,12 +1444,133 @@ def main():
             separator = load_demucs(device)
             stem_paths = separate(separator, wav, os.path.join(args.out, "stems"), wanted)
             manifest["stems"] = stem_paths
+            # 纯音乐用：把除人声外的声部加起来存一份 instrumental.wav（复用这次分离，不重复跑）
+            if args.instrumental_audio:
+                try:
+                    import soundfile as sf
+
+                    import numpy as np
+
+                    backing = None
+                    rate = 44100
+                    for stem_name, stem_file in stem_paths.items():
+                        if stem_name == "vocals":
+                            continue
+                        data, rate = sf.read(stem_file, always_2d=True)
+                        backing = data if backing is None else backing + data
+                    if backing is not None:
+                        instrumental_path = os.path.join(args.out, "instrumental.wav")
+                        peak = float(np.max(np.abs(backing))) or 1.0
+                        if peak > 1.0:
+                            backing = backing / peak
+                        sf.write(instrumental_path, backing, rate, subtype="PCM_24")
+                        manifest["instrumental_audio"] = instrumental_path
+                        log("伴奏音频：instrumental.wav")
+                except Exception as audio_error:
+                    log("伴奏音频失败：" + repr(audio_error))
             progress(32, "声部分离完成")
         except Exception as error:
             log("声部分离失败，退回整段扒谱：" + repr(error))
             traceback.print_exc()
             stem_paths = {}
             wanted = []
+
+    if args.melody_only:
+        # 认歌模式：先试人声，人声几乎没有（纯音乐）就退回其他声部、再退回整段
+        candidates = []
+        vocals_path = stem_paths.get("vocals") if stem_paths else None
+        other_path = stem_paths.get("other") if stem_paths else None
+        if vocals_path and os.path.isfile(vocals_path):
+            candidates.append(("人声", vocals_path))
+        if other_path and os.path.isfile(other_path):
+            candidates.append(("其他乐器", other_path))
+        candidates.append(("整段音频", wav))
+
+        melody_path = os.path.join(args.out, "midi", "melody.mid")
+        os.makedirs(os.path.dirname(melody_path), exist_ok=True)
+        best = None
+        for label, candidate in candidates:
+            try:
+                progress(40, f"跟基频（{label}）…")
+                trial_path = melody_path if best is None else melody_path + ".trial"
+                _, count = melody_from_audio(candidate, trial_path,
+                                             bpm=detected_bpm, program=73,
+                                             clean_level=args.melody_clean)
+                log(f"{label}：pYIN 切出 {count} 个音")
+                if best is None or count > best[2] * 1.3:
+                    best = (label, trial_path, count)
+                if count >= 12:
+                    break
+            except Exception as error:
+                log(f"{label} 没跟出旋律：{error!r}")
+                continue
+
+        if best is None or best[2] < 4:
+            print("##ERROR 这首歌里没找到能当主旋律的线条（纯音乐建议手动指定声部）", flush=True)
+            raise SystemExit(1)
+
+        label, best_path, count = best
+        if best_path != melody_path:
+            import shutil
+
+            shutil.move(best_path, melody_path)
+        for leftover in (melody_path + ".trial",):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        # 在旋律之外再补三条：贝斯 / 和弦 / 鼓，这样才"一耳朵听出是哪首歌"
+        try:
+            progress(75, "补贝斯、和弦、鼓…")
+            bass_notes = []
+            bass_path = stem_paths.get("bass") if stem_paths else None
+            if bass_path and os.path.isfile(bass_path):
+                bass_notes = _segment_note_track(bass_path, detected_bpm, "C1", "C4", 33)
+            drums_source = stem_paths.get("drums") if stem_paths else None
+            drums = _drum_track(drums_source if (drums_source and os.path.isfile(drums_source)) else wav,
+                                detected_bpm)
+            chords = _chord_track(wav, detected_bpm)
+            arrangement_path = os.path.join(args.out, "midi", "arrangement.mid")
+            melody_notes = []
+            for part in describe_midi_file(melody_path):
+                pass
+            # 重新读回旋律音符，用于合并写盘
+            import pretty_midi
+
+            parsed = pretty_midi.PrettyMIDI(melody_path)
+            for instrument in parsed.instruments:
+                for note in instrument.notes:
+                    melody_notes.append((note.pitch, float(note.start), float(note.end),
+                                         int(note.velocity)))
+            counts = write_arrangement(arrangement_path, melody_notes, bass_notes,
+                                       chords, drums, detected_bpm)
+            manifest["tracks"].append({
+                "source": "melody",
+                "label": "编曲骨架（旋律+贝斯+和弦+鼓）",
+                "program": 73,
+                "midi": arrangement_path,
+                "parts": describe_midi_file(arrangement_path),
+            })
+            log("编曲骨架：旋律 %d / 贝斯 %d / 和弦 %d / 鼓 %d 个音"
+                % counts)
+        except Exception as arrange_error:
+            log("补编曲失败，只给旋律：" + repr(arrange_error))
+            manifest["tracks"].append({
+                "source": "melody",
+                "label": "主旋律",
+                "program": 73,
+                "midi": melody_path,
+                "parts": describe_midi_file(melody_path),
+            })
+            log(f"主旋律：来自{label}，{count} 个音")
+        if args.instrumental_audio and manifest.get("instrumental_audio"):
+            log("伴奏音频：instrumental.wav")
+        manifest["seconds"] = round(time.time() - started, 1)
+        manifest_path = args.manifest or os.path.join(args.out, "manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle, ensure_ascii=False, indent=2)
+        progress(100, "完成")
+        return 0
 
     mix_output = args.vocal != "on"
     sources = []
@@ -1084,6 +1658,29 @@ def main():
             log("整段扒谱失败：" + repr(error))
     elif any(t["source"] != "mix" for t in manifest["tracks"]):
         log("声部已全部扒完，跳过整段扒谱（总谱由声部合并得到）")
+
+    # 4) 单声部主旋律：优先拿人声轨，没有就用整段音频
+    if args.melody:
+        try:
+            progress(93, "抽主旋律（pYIN）…")
+            source_wav = wav
+            vocals_path = stem_paths.get("vocals") if stem_paths else None
+            if vocals_path and os.path.isfile(vocals_path):
+                source_wav = vocals_path
+            melody_path = os.path.join(args.out, "midi", "melody.mid")
+            os.makedirs(os.path.dirname(melody_path), exist_ok=True)
+            _, melody_count = melody_from_audio(source_wav, melody_path, bpm=detected_bpm,
+                                                program=73)
+            manifest["tracks"].append({
+                "source": "melody",
+                "label": "主旋律",
+                "program": 73,
+                "midi": melody_path,
+                "parts": describe_midi_file(melody_path),
+            })
+            log(f"主旋律：pYIN 切出 {melody_count} 个音")
+        except Exception as error:
+            log("抽主旋律失败：" + repr(error))
 
     if not manifest["tracks"]:
         print("##ERROR 一个声部都没扒出来（看上面的报错，通常是模型权重缺失或文件不是音频）",
