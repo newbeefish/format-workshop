@@ -117,7 +117,7 @@ final class MidiFinder {
             return collected;
         }
         log.accept("搜索：「" + cleaned + "」");
-        for (Hit hit : searchPage(cleaned, cleaned, "")) {
+        for (Hit hit : searchPageLoose(cleaned)) {
             if (seen.add(hit.slug())) {
                 collected.add(hit);
             }
@@ -181,6 +181,44 @@ final class MidiFinder {
             // 读不到标签就算了
         }
         return tags;
+    }
+
+    /** 关键词搜索：命中查询词就给分，不因为标题长而倒扣。 */
+    private static List<Hit> searchPageLoose(String query) {
+        List<Hit> list = new ArrayList<>();
+        try {
+            String url = SITE + "/search?q=" + URLEncoder.encode(query, StandardCharsets.UTF_8);
+            String html = get(url);
+            Pattern pattern = Pattern.compile("href=\"/([a-z0-9\\-]+-mid)\"\\s+title=\"([^\"]+)\"");
+            Matcher matcher = pattern.matcher(html);
+            Set<String> seen = new LinkedHashSet<>();
+            String compactQuery = normalize(query).replace(" ", "");
+            while (matcher.find()) {
+                String slug = matcher.group(1);
+                String candidateTitle = matcher.group(2);
+                if (!seen.add(slug)) {
+                    continue;
+                }
+                String haystack = " " + normalize(candidateTitle) + " ";
+                int value = 0;
+                for (String word : normalize(query).split(" ")) {
+                    if (word.length() >= 2 && haystack.contains(word)) {
+                        value += 10;
+                    }
+                }
+                if (value == 0) {
+                    continue;
+                }
+                String compactTitle = haystack.replace(" ", "");
+                if (!compactQuery.isEmpty() && compactTitle.contains(compactQuery)) {
+                    value += 5;
+                }
+                list.add(new Hit(slug, candidateTitle, value));
+            }
+        } catch (Exception ignored) {
+            // 网络问题：返回空
+        }
+        return list;
     }
 
     /** 搜一页 bitmidi，解析出候选。 */

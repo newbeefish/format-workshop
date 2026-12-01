@@ -121,7 +121,13 @@ final class ScoreView {
         page.setOpaque(false);
         page.getViewport().setOpaque(false);
         this.card.add(page, BorderLayout.CENTER);
-        this.card.setTransferHandler(new DropHandler());
+        // 拖放要挂在整个面板、滚动面板和内容面板上，否则鼠标在子组件上时不触发
+        DropHandler drop = new DropHandler();
+        this.card.setTransferHandler(drop);
+        page.setTransferHandler(drop);
+        body.setTransferHandler(drop);
+        this.resultList.setTransferHandler(drop);
+        this.searchField.setTransferHandler(drop);
     }
 
     // ---------- 交互 ----------
