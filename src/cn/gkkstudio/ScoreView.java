@@ -113,6 +113,26 @@ final class ScoreView extends JPanel implements BoardView {
         this.add(buildMain(), BorderLayout.CENTER);
         this.add(buildSettings(), BorderLayout.EAST);
         // 整个板块都能接拖放（之前只有别的板块能拖，扒谱板块拖进来没反应）
+        // 启动时清掉输出目录里的临时/残渣文件夹（老版本留下的 _中间文件/_分轨/.fw-temp）
+        for (Path base : new Path[]{this.rootDirectory.resolve("output"),
+                this.rootDirectory.resolve("score")}) {
+            if (!Files.isDirectory(base)) {
+                continue;
+            }
+            try (var stream = Files.list(base)) {
+                for (Path child : stream.toList()) {
+                    String name = child.getFileName().toString();
+                    if (Files.isDirectory(child)
+                            && (name.equals(".fw-temp") || name.endsWith("_中间文件")
+                            || name.endsWith("_分轨"))) {
+                        deleteTree(child);
+                    }
+                }
+            } catch (Exception ignored) {
+                // 清不掉就算了
+            }
+        }
+
         this.setTransferHandler(new DropHandler());
         fillQualities();
         // 单轨（不分声部）时默认抽主旋律：整段扒出来的多声部很难听出歌，抽一条线更容易认
@@ -439,6 +459,14 @@ final class ScoreView extends JPanel implements BoardView {
         this.outputField.setAlignmentX(Component.LEFT_ALIGNMENT);
         body.add(this.outputField);
         body.add(Box.createVerticalStrut(4));
+        JButton jianpuButton = UiKit.secondaryButton("简谱 → MIDI…");
+        jianpuButton.setAlignmentX(Component.LEFT_ALIGNMENT);
+        jianpuButton.setMaximumSize(new Dimension(268, 28));
+        jianpuButton.setToolTipText("把简谱文本贴进来，选乐器，输出 MIDI");
+        jianpuButton.addActionListener(event -> this.importJianpu());
+        body.add(jianpuButton);
+        body.add(Box.createVerticalStrut(4));
+
         JButton chooseOutput = UiKit.secondaryButton("更改文件夹…");
         chooseOutput.setAlignmentX(Component.LEFT_ALIGNMENT);
         chooseOutput.setMaximumSize(new Dimension(268, 28));
@@ -659,6 +687,72 @@ final class ScoreView extends JPanel implements BoardView {
         this.qualityBox.setModel(new javax.swing.DefaultComboBoxModel<>(list.toArray(new ScoreEngine.Quality[0])));
         if (list.size() == 1) {
             this.qualityBox.setToolTipText("安装包只带了 MR-MT3 权重，所以只显示这一档");
+        }
+    }
+
+    /** 简谱文本 → MIDI：贴文本、选乐器、给个 bpm，导出到输出目录。 */
+    private void importJianpu() {
+        JTextArea area = new JTextArea(8, 34);
+        area.setLineWrap(true);
+        area.setFont(new java.awt.Font(java.awt.Font.MONOSPACED, java.awt.Font.PLAIN, 14));
+        area.setText("1 2 3 5 | 6 5 3 - | 2 3 5 3 | 2 - - -");
+        JSpinner bpmSpinner = new JSpinner(new SpinnerNumberModel(100, 40, 240, 1));
+        JComboBox<String> instrumentBox = new JComboBox<>(new String[]{
+                "钢琴", "长笛", "小提琴", "合成器", "人声合唱", "尼龙吉他"});
+        JPanel panel = new JPanel();
+        panel.setOpaque(false);
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        panel.add(new JLabel("把简谱贴进来（1-7 音符，0 休止，' 高八度，, 低八度，- 延长，_ 减半，. 附点）"));
+        panel.add(Box.createVerticalStrut(4));
+        panel.add(new JScrollPane(area));
+        panel.add(Box.createVerticalStrut(6));
+        JPanel row = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 6, 0));
+        row.setOpaque(false);
+        row.add(new JLabel("乐器"));
+        row.add(instrumentBox);
+        row.add(new JLabel("速度"));
+        row.add(bpmSpinner);
+        panel.add(row);
+
+        int choice = JOptionPane.showConfirmDialog(this, panel, "简谱 → MIDI",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+        int program = switch ((String) instrumentBox.getSelectedItem()) {
+            case "长笛" -> 73;
+            case "小提琴" -> 40;
+            case "合成器" -> 81;
+            case "人声合唱" -> 53;
+            case "尼龙吉他" -> 24;
+            default -> 0;
+        };
+        double bpm = ((Number) bpmSpinner.getValue()).doubleValue();
+        java.util.List<Score.Note> notes = Jianpu.parse(area.getText(), 60, bpm);
+        if (notes.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "没解析出音符，检查一下简谱内容。", "解析失败",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        try {
+            Score score = new Score();
+            score.resolution = 480;
+            score.bpm = bpm;
+            Score.Part part = new Score.Part("简谱", program);
+            part.notes.addAll(notes);
+            score.parts.add(part);
+            score.sortNotes();
+            Path output = Path.of(this.outputField.getText().trim().isEmpty()
+                    ? this.rootDirectory.resolve("output").toString()
+                    : this.outputField.getText().trim());
+            Files.createDirectories(output);
+            Path target = output.resolve("简谱_" + System.currentTimeMillis() + ".mid");
+            ScoreExport.write(score, target, "简谱");
+            this.appendLog("简谱已导出：" + target.getFileName() + "（"
+                    + notes.size() + " 个音，" + Math.round(bpm) + " BPM）");
+        } catch (Exception error) {
+            JOptionPane.showMessageDialog(this, "导出失败：" + error.getMessage(), "出错了",
+                    JOptionPane.ERROR_MESSAGE);
         }
     }
 
